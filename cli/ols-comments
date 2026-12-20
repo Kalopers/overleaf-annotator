@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export OL_COMMENTS_PROG="ols-comments"
+exec python3 "${SCRIPT_DIR}/ol_comments.py" "$@"
