@@ -1,0 +1,114 @@
+services:
+  overleaf:
+    image: ${OVERLEAF_IMAGE:-overleaf-annotator-ce:6.3.4}
+    build:
+      context: ./overleaf
+      dockerfile: Dockerfile
+      args:
+        OVERLEAF_BASE_IMAGE: ${OVERLEAF_BASE_IMAGE:-sharelatex/sharelatex:6.3.4}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - ./.env
+    environment:
+      GIT_BRIDGE_ENABLED: "false"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      OVERLEAF_REDIS_HOST: redis
+      V1_HISTORY_URL: http://127.0.0.1:3100/api
+      OVERLEAF_MONGO_URL: mongodb://${MONGO_REPLSET_HOST:-mongo}/sharelatex
+    ports:
+      - "${OVERLEAF_BIND_ADDR:-127.0.0.1:8080}:80"
+    volumes:
+      - ./data/overleaf:/var/lib/overleaf
+      - ./overleaf/nginx/30-annotator.conf:/etc/nginx/vhost-extras/overleaf/30-annotator.conf:ro
+    networks:
+      overleaf_net:
+        aliases:
+          - overleaf
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      overleaf-annotator:
+        condition: service_healthy
+
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 2g
+    command: ["--replSet", "overleaf", "--bind_ip_all"]
+    volumes:
+      - ./data/mongo:/data/db
+    expose:
+      - "27017"
+    networks:
+      overleaf_net:
+        aliases:
+          - mongo
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          mongosh --quiet --eval "
+            try {
+              var s = rs.status();
+              if (s.ok === 1 && db.hello().isWritablePrimary) quit(0);
+              quit(1);
+            } catch (e) {
+              if (e.code === 94 || (e.message && e.message.indexOf('no replset config') !== -1)) {
+                rs.initiate({_id: 'overleaf', members: [{_id: 0, host: '${MONGO_REPLSET_HOST:-mongo}:27017'}]});
+              }
+              quit(1);
+            }
+          "
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ./data/redis:/data
+    expose:
+      - "6379"
+    networks:
+      overleaf_net:
+        aliases:
+          - redis
+
+  overleaf-annotator:
+    image: ${ANNOTATOR_IMAGE:-overleaf-annotator-sidecar:latest}
+    build:
+      context: ./annotator
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      ANNOTATOR_DATA_DIR: /data
+      ANNOTATOR_OVERLEAF_URL: http://overleaf:80
+      ANNOTATOR_AUTH_CACHE_TTL: "15"
+      ANNOTATOR_PDF_HD_DPI: "${ANNOTATOR_PDF_HD_DPI:-260}"
+      ANNOTATOR_PORT: "8787"
+    volumes:
+      - ./data/annotator:/data
+    expose:
+      - "8787"
+    networks:
+      overleaf_net:
+        aliases:
+          - overleaf-annotator
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+networks:
+  overleaf_net:
+    driver: bridge
