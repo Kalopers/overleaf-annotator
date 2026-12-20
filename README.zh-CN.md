@@ -1,6 +1,6 @@
 # Overleaf Annotator（简体中文）
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-orange.svg)](LICENSE)
 [![Overleaf CE](https://img.shields.io/badge/Overleaf%20CE-6.3.4-47A141.svg)](https://github.com/overleaf/overleaf)
 [![Python CLI](https://img.shields.io/badge/CLI-Python%203.10%2B%20stdlib-3776AB.svg)](cli/ol_comments.py)
 
@@ -87,4 +87,4 @@ ol-comments resolve c01 c02 --note "已按高清裁剪图调整 Figure 1 并同�
 
 ## 开源协议
 
-MIT © 2026 Overleaf Annotator Contributors，详见 [LICENSE](LICENSE)。
+MIT 非商业许可协议（MIT-NC）© 2026 Overleaf Annotator Contributors — 个人、学术与非商业用途免费开源，商业用途需提前获得书面授权，详见 [LICENSE](LICENSE)。

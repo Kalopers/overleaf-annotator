@@ -7,7 +7,7 @@ name = "overleaf-annotator-cli"
 version = "1.1.0"
 description = "Cross-platform stdlib-only CLI for Overleaf Annotator (ol-comments & ols-comments)."
 requires-python = ">=3.10"
-license = "MIT"
+license = "LicenseRef-MIT-NC"
 keywords = ["overleaf", "latex", "annotations", "ai-agent", "cli"]
 dependencies = []
 
