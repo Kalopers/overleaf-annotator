@@ -7,10 +7,301 @@
   const API_BASE = '/_annotator/api';
   const BOX_MODE_STORAGE_KEY = 'ola:boxMode:v1';
   const COMPOSER_PIN_STORAGE_KEY = 'ola:composerPin:v1';
+  const LANG_STORAGE_KEY = 'ola:lang:v1';
+  const HIDE_OVERLAYS_STORAGE_KEY = 'ola:hideOverlays:v1';
   const REF_MAX_SIDE = 1600;
   const SMART_DRAG_THRESHOLD_PX = 8;
   const PIN_DRAG_PASSTHROUGH_PX = 6;
   const TAG_COLLISION_DIST_PX = 24;
+
+  // ---------------------------------------------------------------------------
+  // Lightweight i18n (en / zh auto-detect + manual toggle)
+  // ---------------------------------------------------------------------------
+  const I18N = {
+    en: {
+      justNow: 'just now',
+      minsAgo: '{n}m ago',
+      hrsAgo: '{n}h ago',
+      undo: 'Undo',
+      commentBtn: 'Comment',
+      composerPinnedTitle: 'Composer Pinned',
+      composerPdfRegion: 'PDF Box · Page {page}',
+      composerPdfText: 'PDF Text · Page {page}',
+      composerImageFile: 'Image Box · {file}',
+      composerTexSel: 'Source · {file} L{range}',
+      composerNewTitle: 'New Comment',
+      maxRefsToast: 'Up to 10 reference images per comment',
+      removeRefTitle: 'Remove reference image',
+      composerPlaceholder: 'Write a review comment… (Ctrl+V to paste reference screenshot)',
+      composerIdlePlaceholder: 'Draw a box or select text to start another (you can draft text first)…',
+      addCommentBtn: 'Add Comment',
+      addedPrefix: 'Added {id}',
+      idleSuffix: ' · Draw a box or select text to add another',
+      commentWord: 'comment',
+      needSelectionToast: 'Draw a box or select text before submitting (draft preserved)',
+      savingAuthor: 'Saving…',
+      addedToast: 'Added comment {id}',
+      saveFailed: 'Save failed: {msg}',
+      pinTitleOn: 'Position pinned (click to unpin and follow selection)',
+      pinTitleOff: 'Pin popover position (keep future comments anchored here)',
+      unpinnedToast: 'Unpinned composer — following selection',
+      pinnedToast: 'Composer position pinned',
+      dragHeaderTitle: 'Drag to move composer',
+      closeEscTitle: 'Close (Esc)',
+      addRefTitle: 'Attach reference screenshot (or Ctrl+V)',
+      composerHint: 'Enter to submit · Ctrl+V image',
+      cancel: 'Cancel',
+      save: 'Save',
+      send: 'Reply',
+      boxBannerText: 'Forced box mode · Drag anywhere (including over text) · Esc to exit',
+      exit: 'Exit',
+      boxBtnTitle: 'Forced box mode (draw over text, shortcut B; in normal mode drag directly on figures/margins)',
+      boxBtnLabel: 'Box Select',
+      noCanvasToast: 'Canvas not rendered yet, please try again',
+      captureFailed: 'Region capture failed: {msg}',
+      imageDragHint: 'Drag to box-annotate',
+      cropLabel: 'Crop',
+      contextLabel: 'Context',
+      imagePreviewTitle: 'Image Preview',
+      launcherTitle: 'Open Comments Drawer',
+      refreshTitle: 'Refresh comments',
+      hideOverlaysTitle: 'Hide canvas boxes',
+      showOverlaysTitle: 'Show canvas boxes',
+      overlaysHiddenToast: 'Canvas boxes hidden',
+      overlaysShownToast: 'Canvas boxes shown',
+      langSwitchTitle: 'Switch language (EN / 中文)',
+      langToggleLabel: '中',
+      readOnlyBadge: 'Read-only',
+      backToList: '← Back to comments',
+      cliTokenMgmt: 'CLI Tokens',
+      scopeAll: 'All',
+      scopeCurrent: 'Current View',
+      groupPdfPage: 'PDF · Page {page}',
+      groupImage: 'Image · {file}',
+      groupSource: 'Source · {file}',
+      updatedToast: 'Updated {id}',
+      updateFailed: 'Update failed: {msg}',
+      staleBuild: 'Older build',
+      editTitle: 'Edit',
+      replyTitle: 'Reply',
+      resolveTitle: 'Mark resolved',
+      reopenTitle: 'Reopen',
+      resolvedToast: 'Resolved {id}',
+      reopenedToast: 'Reopened {id}',
+      actionFailed: 'Action failed: {msg}',
+      deleteTitle: 'Delete',
+      deletedToast: 'Deleted {id}',
+      restoredToast: 'Restored {id}',
+      undoFailed: 'Undo failed: {msg}',
+      deleteFailed: 'Delete failed: {msg}',
+      clickCropTitle: 'Click to view full crop & context',
+      pdfPageShort: 'PDF Page {page}',
+      clickRefTitle: 'Click to view reference image',
+      refPreviewTitle: 'Reference #{n}',
+      resolutionPrefix: 'Resolution note: {note}',
+      replyPlaceholder: 'Write a reply… (Enter to send)',
+      replyAddedToast: 'Reply added to {id}',
+      replyDeletedToast: 'Reply deleted',
+      replyDeleteTitle: 'Delete reply',
+      repliesCountOne: '1 reply',
+      repliesCountMany: '{n} replies',
+      emptyOpen: 'No open comments yet.',
+      emptyResolved: 'No resolved comments yet.',
+      emptyHint: 'Drag on PDF figures/margins to box-annotate, select PDF text to comment, press B for forced box mode, or annotate images & .tex lines directly.',
+      loadTokensFailed: 'Failed to load tokens: {msg}',
+      tokenNamePlaceholder: 'Token label',
+      tokenScopeAll: 'All accessible projects (recommended)',
+      tokenScopeCurrent: 'Current project only ({name})',
+      generateTokenBtn: 'Generate CLI Token',
+      tokenCreatedToast: 'CLI Token created — copy it now',
+      createFailed: 'Creation failed: {msg}',
+      createTokenHeading: 'Create Personal CLI Token',
+      createTokenDesc: 'Only a salted hash is stored server-side. The full token is shown once and can be revoked anytime.',
+      newTokenHeading: 'New Token (shown once)',
+      initCmdLabel: 'Quick init command:',
+      copyInitCmd: 'Copy init command',
+      copiedInitCmd: 'Copied ol-comments init command',
+      copyTokenOnly: 'Copy token only',
+      copiedToken: 'Copied token',
+      activeTokensHeading: 'Active Tokens ({n})',
+      noTokensYet: 'No CLI tokens created yet.',
+      tokenProjectCount: '{prefix} · {n} project(s)',
+      revokeBtn: 'Revoke',
+      revokedToast: 'Revoked token: {name}',
+      revokeFailed: 'Revoke failed: {msg}',
+      copiedClipboard: 'Copied to clipboard',
+      copiedAiPrompt: 'Copied AI prompt to clipboard',
+      copyAiPromptBtn: 'Copy AI Prompt',
+      downloadZipBtn: 'Download ZIP',
+      cliTokenSettingsBtn: 'CLI Token',
+      resolveAllBtn: 'Resolve All',
+      noOpenToResolve: 'No open comments to resolve',
+      batchResolvedToast: 'Marked {n} comment(s) resolved',
+      aiPromptLine1: 'Please run `ol-comments pull` to fetch the {n} open comment(s) for Overleaf project "{name}" (including inbox.md and crops/context/refs images).',
+      aiPromptLine2: 'Inspect inbox.md together with every crop and context image, update the local LaTeX source/figures accordingly, and then run `ol-comments resolve --all --note "Updated and synced"` to mark them resolved.',
+      aiPromptOverview: '\nCurrent open comments:\n',
+    },
+    zh: {
+      justNow: '刚刚',
+      minsAgo: '{n} 分钟前',
+      hrsAgo: '{n} 小时前',
+      undo: 'Undo 撤销',
+      commentBtn: '批注',
+      composerPinnedTitle: '批注弹窗已固定',
+      composerPdfRegion: 'PDF 框选 · 第 {page} 页',
+      composerPdfText: 'PDF 划词 · 第 {page} 页',
+      composerImageFile: '图片框选 · {file}',
+      composerTexSel: '源码 · {file} L{range}',
+      composerNewTitle: '新增批注',
+      maxRefsToast: '单条批注最多粘贴 10 张参考图',
+      removeRefTitle: '移除参考图',
+      composerPlaceholder: '写下批注修改意见…（支持 Ctrl+V 粘贴参考截图）',
+      composerIdlePlaceholder: '继续在 PDF/图片框选或划词即可新建（可先输入草稿）…',
+      addCommentBtn: '添加批注',
+      addedPrefix: '已添加 {id}',
+      idleSuffix: ' · 继续框选或划词可新建',
+      commentWord: '批注',
+      needSelectionToast: '请先框选区域或划词再提交（草稿会保留）',
+      savingAuthor: '正在保存…',
+      addedToast: '已添加批注 {id}',
+      saveFailed: '保存失败：{msg}',
+      pinTitleOn: '已固定弹窗位置（点击取消固定，恢复跟随选区）',
+      pinTitleOff: '固定弹窗位置（后续新建批注均在此处打开）',
+      unpinnedToast: '已取消固定位置，恢复跟随选区',
+      pinnedToast: '已固定批注弹窗位置',
+      dragHeaderTitle: '按住拖拽移动弹窗位置',
+      closeEscTitle: '关闭 (Esc)',
+      addRefTitle: '添加参考截图 (或直接 Ctrl+V)',
+      composerHint: 'Enter 提交 · Ctrl+V 贴图',
+      cancel: '取消',
+      save: '保存',
+      send: '回复',
+      boxBannerText: '强制框选模式 · 任意位置拖拽画框（可跨文字）· 按 Esc 退出',
+      exit: '退出',
+      boxBtnTitle: '强制框选模式（可跨文字起手框选，快捷键 B；普通模式下在图片/空白区直接拖拽即可画框）',
+      boxBtnLabel: '框选批注',
+      noCanvasToast: '未检测到已渲染画布，请稍候重试',
+      captureFailed: '截取区域失败：{msg}',
+      imageDragHint: '直接拖拽画框添加批注',
+      cropLabel: '局部特写 (Crop)',
+      contextLabel: '定位上下文 (Context)',
+      imagePreviewTitle: '图片预览',
+      launcherTitle: '打开 Comments 批注抽屉',
+      refreshTitle: '刷新批注',
+      hideOverlaysTitle: '隐藏画布上的选区框',
+      showOverlaysTitle: '显示画布上的选区框',
+      overlaysHiddenToast: '已隐藏画布选区框',
+      overlaysShownToast: '已显示画布选区框',
+      langSwitchTitle: '切换界面语言 (EN / 中文)',
+      langToggleLabel: 'EN',
+      readOnlyBadge: '只读',
+      backToList: '← 返回批注列表',
+      cliTokenMgmt: 'CLI Token 管理',
+      scopeAll: '全部',
+      scopeCurrent: '当前视图',
+      groupPdfPage: 'PDF · 第 {page} 页',
+      groupImage: '图片 · {file}',
+      groupSource: '源码 · {file}',
+      updatedToast: '已更新 {id}',
+      updateFailed: '更新失败：{msg}',
+      staleBuild: '较早编译版本',
+      editTitle: '编辑',
+      replyTitle: '追评回复',
+      resolveTitle: '标为已解决',
+      reopenTitle: '重新打开',
+      resolvedToast: '已解决 {id}',
+      reopenedToast: '已重新打开 {id}',
+      actionFailed: '操作失败：{msg}',
+      deleteTitle: '删除',
+      deletedToast: '已删除 {id}',
+      restoredToast: '已撤销删除 {id}',
+      undoFailed: '撤销失败：{msg}',
+      deleteFailed: '删除失败：{msg}',
+      clickCropTitle: '点击查看大图与定位上下文',
+      pdfPageShort: 'PDF 第 {page} 页',
+      clickRefTitle: '点击查看参考图',
+      refPreviewTitle: '参考截图 #{n}',
+      resolutionPrefix: '已解决备注：{note}',
+      replyPlaceholder: '输入追评内容…（Enter 发送）',
+      replyAddedToast: '已回复 {id}',
+      replyDeletedToast: '已删除回复',
+      replyDeleteTitle: '删除回复',
+      repliesCountOne: '1 条追评',
+      repliesCountMany: '{n} 条追评',
+      emptyOpen: '当前没有未解决的批注。',
+      emptyResolved: '暂无已解决的历史批注。',
+      emptyHint: 'PDF 图片/空白区可直接拖拽画框，文字上直接划词，跨文字框选可点「框选批注」(或按 B)；图片文件直接画框，.tex 源码直接选中。',
+      loadTokensFailed: '加载 Token 失败：{msg}',
+      tokenNamePlaceholder: 'Token 备注名称',
+      tokenScopeAll: '我可访问的全部项目（推荐）',
+      tokenScopeCurrent: '仅当前项目（{name}）',
+      generateTokenBtn: '一键生成 CLI Token',
+      tokenCreatedToast: 'CLI Token 已生成，请立即复制保存',
+      createFailed: '生成失败：{msg}',
+      createTokenHeading: '生成个人 CLI Token',
+      createTokenDesc: '后端仅保存加盐哈希；生成后仅完整展示一次，可随时吊销。',
+      newTokenHeading: '新 Token（仅显示一次）',
+      initCmdLabel: '一键初始化命令：',
+      copyInitCmd: '复制初始化命令',
+      copiedInitCmd: '已复制 ol-comments init 命令',
+      copyTokenOnly: '仅复制 Token',
+      copiedToken: '已复制 Token',
+      activeTokensHeading: '已生效 Token ({n})',
+      noTokensYet: '尚未创建 CLI Token。',
+      tokenProjectCount: '{prefix} · {n} 项目',
+      revokeBtn: '吊销',
+      revokedToast: '已吊销 Token：{name}',
+      revokeFailed: '吊销失败：{msg}',
+      copiedClipboard: '已复制到剪贴板',
+      copiedAiPrompt: '已复制给 AI 的处理指令',
+      copyAiPromptBtn: '复制给 AI 指令',
+      downloadZipBtn: '下载批注包 (.zip)',
+      cliTokenSettingsBtn: 'CLI Token 设置',
+      resolveAllBtn: '全部标为已解决',
+      noOpenToResolve: '当前没有未解决批注',
+      batchResolvedToast: '已将 {n} 条批注标为已解决',
+      aiPromptLine1: '请运行 `ol-comments pull` 拉取 Overleaf 项目「{name}」当前 {n} 条未解决批注（包含 inbox.md 以及 crops / context / refs 图片）。',
+      aiPromptLine2: '请先通读 inbox.md 并查看对应的局部裁剪图与定位上下文图，按批注修改本地 LaTeX 源码/图片并确认无误后，再运行 `ol-comments resolve --all --note "已修改并同步"` 回写状态。',
+      aiPromptOverview: '\n当前批注概览：\n',
+    },
+  };
+
+  function detectInitialLang() {
+    try {
+      const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+      if (saved === 'en' || saved === 'zh') return saved;
+    } catch (_) {}
+    const docLang = (document.documentElement.getAttribute('lang') || '').trim().toLowerCase();
+    const navLang = (navigator.language || '').trim().toLowerCase();
+    // Prefer Overleaf page lang if explicitly zh, else check navigator.language
+    if (docLang.startsWith('zh') || navLang.startsWith('zh')) return 'zh';
+    return 'en';
+  }
+
+  function loadPersistedOverlaysHidden() {
+    try {
+      return window.localStorage.getItem(HIDE_OVERLAYS_STORAGE_KEY) === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function savePersistedOverlaysHidden(hidden) {
+    try {
+      window.localStorage.setItem(HIDE_OVERLAYS_STORAGE_KEY, hidden ? '1' : '0');
+    } catch (_) {}
+  }
+
+  function t(key, vars) {
+    const dict = I18N[state.lang] || I18N.en;
+    let str = dict[key] !== undefined ? dict[key] : (I18N.en[key] || key);
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        str = str.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return str;
+  }
 
   // ---------------------------------------------------------------------------
   // Project Detection & Network Observer (Build Fingerprint + SyncTeX Metadata)
@@ -88,6 +379,10 @@
   const state = {
     projectId,
     projectName: detectProjectName(),
+    lang: detectInitialLang(),
+    overlaysHidden: loadPersistedOverlaysHidden(),
+    accessLevel: 'owner',
+    canWrite: true,
     comments: [],
     counts: { open_count: 0, resolved_count: 0, total_count: 0 },
     entities: [],
@@ -116,6 +411,8 @@
     isDrawingBox: false,
     isDraggingComposer: false,
     isInlineEditing: false,
+    activeReplyCommentId: null,
+    replyExpandOverrides: new Map(), // commentId -> boolean (true=expanded, false=collapsed)
     commentsEtag: null,
     commentsRevision: 0,
     syncInFlight: false,
@@ -123,6 +420,10 @@
     pdfSelectionTimer: null,
     pendingUploads: new Set(),
   };
+
+  if (state.overlaysHidden) {
+    document.documentElement.classList.add('ola-overlays-hidden');
+  }
 
   function schedulePdfPrefetch() {
     const { buildId, pdfUrl } = state.compileMeta;
@@ -315,6 +616,9 @@
     copy: () => svgIcon(['M9 9h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2z', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1']),
     download: () => svgIcon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3']),
     pin: () => svgIcon(['M12 17v5', 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z']),
+    eye: () => svgIcon(['M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z', 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z']),
+    eyeOff: () => svgIcon(['M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94', 'M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19', 'M14.12 14.12a3 3 0 1 1-4.24-4.24', 'M1 1l22 22']),
+    reply: () => svgIcon(['M9 17l-5-5 5-5', 'M20 18v-2a4 4 0 0 0-4-4H4']),
   };
 
   function clamp(v, min, max) {
@@ -326,9 +630,9 @@
     const d = new Date(isoStr);
     if (Number.isNaN(d.getTime())) return '';
     const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
-    if (diffSec < 60) return '刚刚';
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+    if (diffSec < 60) return t('justNow');
+    if (diffSec < 3600) return t('minsAgo', { n: Math.floor(diffSec / 60) });
+    if (diffSec < 86400) return t('hrsAgo', { n: Math.floor(diffSec / 3600) });
     return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   }
 
@@ -478,6 +782,11 @@
 
       if (nextEtag) state.commentsEtag = nextEtag;
       if (typeof data.revision === 'number') state.commentsRevision = data.revision;
+      if (typeof data.access_level === 'string') state.accessLevel = data.access_level;
+      if (typeof data.can_write === 'boolean') {
+        state.canWrite = data.can_write;
+        updateReadOnlyUI();
+      }
       state.comments = data.comments || [];
       syncLocalViews();
       return 'updated';
@@ -816,7 +1125,7 @@
       const undoBtn = el('button', {
         type: 'button',
         className: 'ola-toast-undo',
-        text: 'Undo 撤销',
+        text: t('undo'),
         onClick: async () => {
           dismiss();
           await options.undoAction();
@@ -865,7 +1174,7 @@
         },
       },
       ICONS.plus(),
-      el('span', { text: 'Comment' })
+      el('span', { text: t('commentBtn') })
     );
     rootEl.appendChild(floatPillEl);
   }
@@ -1038,18 +1347,21 @@
   }
 
   function formatComposerTitle(spec) {
-    if (!spec) return '批注弹窗已固定';
+    if (!spec) return t('composerPinnedTitle');
     switch (spec.targetType) {
       case 'pdf_region':
-        return `PDF 框选 · 第 ${spec.page} 页`;
+        return t('composerPdfRegion', { page: spec.page });
       case 'pdf_text':
-        return `PDF 划词 · 第 ${spec.page} 页`;
+        return t('composerPdfText', { page: spec.page });
       case 'image_file':
-        return `图片框选 · ${spec.filePath}`;
+        return t('composerImageFile', { file: spec.filePath });
       case 'tex_selection':
-        return `源码 · ${spec.filePath} L${spec.startLine}${spec.endLine && spec.endLine !== spec.startLine ? `-L${spec.endLine}` : ''}`;
+        return t('composerTexSel', {
+          file: spec.filePath,
+          range: `${spec.startLine}${spec.endLine && spec.endLine !== spec.startLine ? `-L${spec.endLine}` : ''}`,
+        });
       default:
-        return '新增批注';
+        return t('composerNewTitle');
     }
   }
 
@@ -1104,7 +1416,7 @@
     function addRefBlob(rawBlob) {
       if (!rawBlob || !rawBlob.type.startsWith('image/')) return;
       if (refItems.length >= 10) {
-        showToast('单条批注最多粘贴 10 张参考图');
+        showToast(t('maxRefsToast'));
         return;
       }
       const previewUrl = URL.createObjectURL(rawBlob);
@@ -1125,7 +1437,7 @@
           el('button', {
             type: 'button',
             className: 'ola-ref-remove',
-            title: '移除参考图',
+            title: t('removeRefTitle'),
             text: '×',
             onClick: () => {
               const idx = refItems.indexOf(item);
@@ -1141,7 +1453,7 @@
 
     const textarea = el('textarea', {
       className: 'ola-textarea',
-      placeholder: '写下批注修改意见…（支持 Ctrl+V 粘贴参考截图）',
+      placeholder: t('composerPlaceholder'),
       dataset: { testid: 'ola-composer-textarea' },
     });
 
@@ -1188,7 +1500,7 @@
     const submitBtn = el('button', {
       type: 'button',
       className: 'ola-btn ola-btn-primary',
-      text: '添加批注',
+      text: t('addCommentBtn'),
       dataset: { testid: 'ola-composer-submit' },
     });
 
@@ -1242,8 +1554,8 @@
       }
 
       submitBtn.disabled = false;
-      submitBtn.textContent = '添加批注';
-      textarea.placeholder = '写下批注修改意见…（支持 Ctrl+V 粘贴参考截图）';
+      submitBtn.textContent = t('addCommentBtn');
+      textarea.placeholder = t('composerPlaceholder');
 
       if (nextSpec.synctexPromise) {
         nextSpec.synctexPromise.then((hit) => {
@@ -1262,7 +1574,9 @@
       }
     }
 
-    function enterIdleState(initialLabel = '批注') {
+    let lastIdleLabel = '';
+
+    function enterIdleState(initialLabel = t('commentWord')) {
       specVersion += 1;
       if (cancelIdleContext) {
         cancelIdleContext();
@@ -1278,37 +1592,38 @@
       pendingCropPromise = null;
       contextPromise = null;
       cropPreviewImg = null;
+      lastIdleLabel = initialLabel;
 
       // Reset draft text & refs for next comment
       textarea.value = '';
       refItems.length = 0;
       renderRefStrip();
 
-      titleTextEl.textContent = '批注弹窗已固定';
+      titleTextEl.textContent = t('composerPinnedTitle');
       synctexChip.textContent = '';
       synctexChip.style.display = 'none';
 
-      idleStrongEl = el('strong', { text: `已添加 ${initialLabel}` });
+      idleStrongEl = el('strong', { text: t('addedPrefix', { id: initialLabel }) });
       previewWrap.textContent = '';
       previewWrap.appendChild(
         el(
           'div',
           { className: 'ola-composer-idle', dataset: { testid: 'ola-composer-idle' } },
           idleStrongEl,
-          ' · 继续框选或划词可新建'
+          t('idleSuffix')
         )
       );
 
       submitBtn.disabled = true;
-      submitBtn.textContent = '添加批注';
-      textarea.placeholder = '继续在 PDF/图片框选或划词即可新建（可先输入草稿）…';
+      submitBtn.textContent = t('addCommentBtn');
+      textarea.placeholder = t('composerIdlePlaceholder');
       clampActiveComposerToViewport();
     }
 
     async function doSubmit() {
       if (submitting) return;
       if (isIdle || !currentSpec) {
-        showToast('请先框选区域或划词再提交（草稿会保留）');
+        showToast(t('needSelectionToast'));
         return;
       }
       const text = textarea.value.trim();
@@ -1366,7 +1681,7 @@
         context_url: null,
         ref_images: snapshotRefs.map((r) => ({ filename: 'pending', url: r.previewUrl })),
         comment: text,
-        author: { id: '', name: '正在保存…', email: '' },
+        author: { id: '', name: t('savingAuthor'), email: '' },
         status: 'open',
         resolution_note: '',
         created_at: new Date().toISOString(),
@@ -1376,7 +1691,7 @@
 
       // Optimistic transition: pinned stays open in lightweight idle state; unpinned closes immediately!
       if (stayPinnedOpen) {
-        enterIdleState('批注');
+        enterIdleState(t('commentWord'));
       } else {
         closeComposer(true);
       }
@@ -1469,15 +1784,16 @@
               idleStrongEl &&
               idleStrongEl.isConnected
             ) {
-              idleStrongEl.textContent = `已添加 ${data.comment.short_id}`;
+              lastIdleLabel = data.comment.short_id;
+              idleStrongEl.textContent = t('addedPrefix', { id: data.comment.short_id });
             }
-            showToast(`已添加批注 ${data.comment.short_id}`);
+            showToast(t('addedToast', { id: data.comment.short_id }));
           } else {
             removeLocalComment(optimisticId);
           }
         } catch (err) {
           removeLocalComment(optimisticId);
-          showToast(`保存失败：${err.message}`, { duration: 4500 });
+          showToast(t('saveFailed', { msg: err.message }), { duration: 4500 });
         } finally {
           setTimeout(() => {
             for (const u of retainedUrls) URL.revokeObjectURL(u);
@@ -1511,16 +1827,14 @@
         className: `ola-icon-btn${state.composerPin.pinned ? ' ola-pinned' : ''}`,
         dataset: { testid: 'ola-composer-pin' },
         'aria-pressed': String(state.composerPin.pinned),
-        title: state.composerPin.pinned
-          ? '已固定弹窗位置（点击取消固定，恢复跟随选区）'
-          : '固定弹窗位置（后续新建批注均在此处打开）',
+        title: state.composerPin.pinned ? t('pinTitleOn') : t('pinTitleOff'),
         onClick: (e) => {
           e.stopPropagation();
           if (state.composerPin.pinned) {
             state.composerPin = { pinned: false, left: null, top: null };
             saveComposerPinState(state.composerPin);
             updatePinButtonUI();
-            showToast('已取消固定位置，恢复跟随选区');
+            showToast(t('unpinnedToast'));
             if (isIdle) {
               closeComposer(false);
             }
@@ -1530,7 +1844,7 @@
             state.composerPin = { pinned: true, left: pos.left, top: pos.top };
             saveComposerPinState(state.composerPin);
             updatePinButtonUI();
-            showToast('已固定批注弹窗位置');
+            showToast(t('pinnedToast'));
           }
         },
       },
@@ -1541,17 +1855,27 @@
       const pinned = Boolean(state.composerPin.pinned);
       pinBtn.classList.toggle('ola-pinned', pinned);
       pinBtn.setAttribute('aria-pressed', String(pinned));
-      pinBtn.title = pinned
-        ? '已固定弹窗位置（点击取消固定，恢复跟随选区）'
-        : '固定弹窗位置（后续新建批注均在此处打开）';
+      pinBtn.title = pinned ? t('pinTitleOn') : t('pinTitleOff');
     }
+
+    const composerCloseBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-icon-btn',
+        dataset: { testid: 'ola-composer-close' },
+        title: t('closeEscTitle'),
+        onClick: () => closeComposer(false),
+      },
+      ICONS.close()
+    );
 
     const composerHeaderEl = el(
       'div',
       {
         className: 'ola-composer-header',
         dataset: { testid: 'ola-composer-header' },
-        title: '按住拖拽移动弹窗位置',
+        title: t('dragHeaderTitle'),
       },
       el(
         'div',
@@ -1563,17 +1887,7 @@
         'div',
         { className: 'ola-btn-row', style: { gap: '4px', flexShrink: '0' } },
         pinBtn,
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'ola-icon-btn',
-            dataset: { testid: 'ola-composer-close' },
-            title: '关闭 (Esc)',
-            onClick: () => closeComposer(false),
-          },
-          ICONS.close()
-        )
+        composerCloseBtn
       )
     );
 
@@ -1619,6 +1933,24 @@
       window.addEventListener('mouseup', onUp);
     });
 
+    const addRefBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-icon-btn',
+        title: t('addRefTitle'),
+        onClick: () => fileInput.click(),
+      },
+      ICONS.image()
+    );
+    const composerHintEl = el('span', { className: 'ola-composer-hint', text: t('composerHint') });
+    const composerCancelBtn = el('button', {
+      type: 'button',
+      className: 'ola-btn',
+      text: t('cancel'),
+      onClick: () => closeComposer(false),
+    });
+
     const popoverEl = el(
       'div',
       {
@@ -1632,32 +1964,8 @@
       el(
         'div',
         { className: 'ola-composer-footer' },
-        el(
-          'div',
-          { className: 'ola-btn-row' },
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ola-icon-btn',
-              title: '添加参考截图 (或直接 Ctrl+V)',
-              onClick: () => fileInput.click(),
-            },
-            ICONS.image()
-          ),
-          el('span', { className: 'ola-composer-hint', text: 'Enter 提交 · Ctrl+V 贴图' })
-        ),
-        el(
-          'div',
-          { className: 'ola-btn-row' },
-          el('button', {
-            type: 'button',
-            className: 'ola-btn',
-            text: '取消',
-            onClick: () => closeComposer(false),
-          }),
-          submitBtn
-        )
+        el('div', { className: 'ola-btn-row' }, addRefBtn, composerHintEl),
+        el('div', { className: 'ola-btn-row' }, composerCancelBtn, submitBtn)
       )
     );
 
@@ -1672,6 +1980,30 @@
         return isIdle;
       },
       setSpec: (nextSpec) => applySpecInPlace(nextSpec, false),
+      refreshLanguage: () => {
+        titleTextEl.textContent = formatComposerTitle(currentSpec);
+        composerHeaderEl.title = t('dragHeaderTitle');
+        composerCloseBtn.title = t('closeEscTitle');
+        updatePinButtonUI();
+        addRefBtn.title = t('addRefTitle');
+        composerHintEl.textContent = t('composerHint');
+        composerCancelBtn.textContent = t('cancel');
+        submitBtn.textContent = t('addCommentBtn');
+        textarea.placeholder = isIdle ? t('composerIdlePlaceholder') : t('composerPlaceholder');
+        if (isIdle && idleStrongEl && previewWrap.firstChild) {
+          idleStrongEl.textContent = t('addedPrefix', { id: lastIdleLabel || t('commentWord') });
+          previewWrap.textContent = '';
+          previewWrap.appendChild(
+            el(
+              'div',
+              { className: 'ola-composer-idle', dataset: { testid: 'ola-composer-idle' } },
+              idleStrongEl,
+              t('idleSuffix')
+            )
+          );
+        }
+        renderRefStrip();
+      },
       cancelIdleContext: () => {
         if (cancelIdleContext) cancelIdleContext();
       },
@@ -1714,11 +2046,11 @@
       boxBannerEl = el(
         'div',
         { className: 'ola-box-banner', dataset: { testid: 'ola-box-banner' } },
-        el('span', { text: '强制框选模式 · 任意位置拖拽画框（可跨文字）· 按 Esc 退出' }),
+        el('span', { text: t('boxBannerText') }),
         el('button', {
           type: 'button',
           className: 'ola-box-banner-exit',
-          text: '退出',
+          text: t('exit'),
           onClick: () => setBoxMode(false),
         })
       );
@@ -1768,7 +2100,7 @@
         id: 'ola-pdf-box-btn',
         type: 'button',
         className: `ola-pdf-box-btn${state.boxMode ? ' ola-active' : ''}`,
-        title: '强制框选模式（可跨文字起手框选，快捷键 B；普通模式下在图片/空白区直接拖拽即可画框）',
+        title: t('boxBtnTitle'),
         'aria-pressed': String(state.boxMode),
         dataset: { testid: 'ola-pdf-box-btn' },
         onClick: (e) => {
@@ -1778,7 +2110,7 @@
         },
       },
       ICONS.box(),
-      el('span', { text: '框选批注' })
+      el('span', { text: t('boxBtnLabel') })
     );
     container.appendChild(btn);
   }
@@ -2283,7 +2615,7 @@
 
       if (!sourceEl) {
         if (boxEl.parentNode) boxEl.parentNode.removeChild(boxEl);
-        showToast('未检测到已渲染画布，请稍候重试');
+        showToast(t('noCanvasToast'));
         return;
       }
 
@@ -2310,7 +2642,7 @@
         });
       } catch (err) {
         clearDraft();
-        showToast(`截取区域失败：${err.message}`);
+        showToast(t('captureFailed', { msg: err.message }));
       }
     };
 
@@ -2440,6 +2772,7 @@
   // ---------------------------------------------------------------------------
   // Image File Preview Direct Box Overlay (React-DOM-Safe Fixed Portal)
   // ---------------------------------------------------------------------------
+  const imageHintEl = el('div', { className: 'ola-image-hint', text: t('imageDragHint') });
   const imageOverlayEl = el(
     'div',
     {
@@ -2447,7 +2780,7 @@
       dataset: { testid: 'ola-image-overlay' },
       style: { display: 'none' },
     },
-    el('div', { className: 'ola-image-hint', text: '直接拖拽画框添加批注' })
+    imageHintEl
   );
   rootEl.appendChild(imageOverlayEl);
 
@@ -2748,12 +3081,12 @@
       const cropBtn = el('button', {
         type: 'button',
         className: `ola-seg-btn${currentMode === 'crop' ? ' ola-active' : ''}`,
-        text: '局部特写 (Crop)',
+        text: t('cropLabel'),
       });
       const ctxBtn = el('button', {
         type: 'button',
         className: `ola-seg-btn${currentMode === 'context' ? ' ola-active' : ''}`,
-        text: '定位上下文 (Context)',
+        text: t('contextLabel'),
       });
       cropBtn.addEventListener('click', () => {
         currentMode = 'crop';
@@ -2785,7 +3118,7 @@
         el(
           'div',
           { className: 'ola-lightbox-bar' },
-          el('strong', { text: options.title || '图片预览' }),
+          el('strong', { text: options.title || t('imagePreviewTitle') }),
           options.cropUrl && options.contextUrl ? toggleWrap : null,
           el(
             'button',
@@ -2876,7 +3209,7 @@
     {
       type: 'button',
       className: 'ola-launcher',
-      title: '打开 Comments 批注抽屉',
+      title: t('launcherTitle'),
       dataset: { testid: 'ola-launcher' },
       onClick: () => {
         if (state.drawerOpen) closeDrawer();
@@ -2901,9 +3234,118 @@
     onClick: () => closeDrawer(),
   });
   const drawerOpenCountEl = el('span', { className: 'ola-chip ola-chip-blue', text: '0' });
+  const drawerReadOnlyEl = el('span', {
+    className: 'ola-chip ola-chip-warn',
+    dataset: { testid: 'ola-readonly-badge' },
+    text: t('readOnlyBadge'),
+    style: { display: 'none' },
+  });
   const drawerFiltersEl = el('div', { className: 'ola-drawer-filters' });
   const drawerBodyEl = el('div', { className: 'ola-drawer-body' });
   const drawerFooterEl = el('div', { className: 'ola-drawer-footer' });
+
+  const overlayToggleBtn = el('button', {
+    type: 'button',
+    className: `ola-icon-btn${state.overlaysHidden ? ' ola-eye-off' : ''}`,
+    dataset: { testid: 'ola-overlay-toggle' },
+    'aria-pressed': String(state.overlaysHidden),
+    title: state.overlaysHidden ? t('showOverlaysTitle') : t('hideOverlaysTitle'),
+    onClick: () => setOverlaysHidden(!state.overlaysHidden, { notify: true }),
+  });
+
+  function renderOverlayToggleBtn() {
+    overlayToggleBtn.textContent = '';
+    overlayToggleBtn.appendChild(state.overlaysHidden ? ICONS.eyeOff() : ICONS.eye());
+    overlayToggleBtn.classList.toggle('ola-eye-off', state.overlaysHidden);
+    overlayToggleBtn.setAttribute('aria-pressed', String(state.overlaysHidden));
+    overlayToggleBtn.title = state.overlaysHidden ? t('showOverlaysTitle') : t('hideOverlaysTitle');
+  }
+  renderOverlayToggleBtn();
+
+  function setOverlaysHidden(hidden, options = {}) {
+    state.overlaysHidden = Boolean(hidden);
+    savePersistedOverlaysHidden(state.overlaysHidden);
+    document.documentElement.classList.toggle('ola-overlays-hidden', state.overlaysHidden);
+    renderOverlayToggleBtn();
+    if (options.notify) {
+      showToast(state.overlaysHidden ? t('overlaysHiddenToast') : t('overlaysShownToast'));
+    }
+  }
+
+  const langToggleBtn = el('button', {
+    type: 'button',
+    className: 'ola-lang-btn',
+    dataset: { testid: 'ola-lang-toggle' },
+    title: t('langSwitchTitle'),
+    text: t('langToggleLabel'),
+    onClick: () => setLang(state.lang === 'zh' ? 'en' : 'zh'),
+  });
+
+  const drawerRefreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'ola-icon-btn',
+      dataset: { testid: 'ola-refresh-btn' },
+      title: t('refreshTitle'),
+      onClick: () => refreshComments(),
+    },
+    ICONS.refresh()
+  );
+
+  const drawerCloseBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'ola-icon-btn',
+      dataset: { testid: 'ola-drawer-close' },
+      title: t('closeEscTitle'),
+      onClick: () => closeDrawer(),
+    },
+    ICONS.close()
+  );
+
+  function updateReadOnlyUI() {
+    drawerReadOnlyEl.textContent = t('readOnlyBadge');
+    drawerReadOnlyEl.style.display = state.canWrite ? 'none' : 'inline-flex';
+    if (state.drawerOpen) renderDrawer();
+  }
+
+  function setLang(nextLang) {
+    const clean = nextLang === 'zh' ? 'zh' : 'en';
+    state.lang = clean;
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, clean);
+    } catch (_) {}
+
+    launcherBtn.title = t('launcherTitle');
+    langToggleBtn.textContent = t('langToggleLabel');
+    langToggleBtn.title = t('langSwitchTitle');
+    drawerRefreshBtn.title = t('refreshTitle');
+    drawerCloseBtn.title = t('closeEscTitle');
+    drawerReadOnlyEl.textContent = t('readOnlyBadge');
+    renderOverlayToggleBtn();
+    imageHintEl.textContent = t('imageDragHint');
+
+    const pdfBtn = document.getElementById('ola-pdf-box-btn');
+    if (pdfBtn) {
+      pdfBtn.title = t('boxBtnTitle');
+      const sp = pdfBtn.querySelector('span');
+      if (sp) sp.textContent = t('boxBtnLabel');
+    }
+    if (boxBannerEl) {
+      const sp = boxBannerEl.querySelector('span');
+      const ex = boxBannerEl.querySelector('.ola-box-banner-exit');
+      if (sp) sp.textContent = t('boxBannerText');
+      if (ex) ex.textContent = t('exit');
+    }
+    if (state.composer && typeof state.composer.refreshLanguage === 'function') {
+      state.composer.refreshLanguage();
+    }
+    if (state.drawerOpen) {
+      renderDrawer();
+    }
+  }
 
   const drawerEl = el(
     'aside',
@@ -2919,31 +3361,16 @@
         'div',
         { className: 'ola-drawer-title-wrap' },
         el('h3', { className: 'ola-drawer-title', text: 'Comments' }),
-        drawerOpenCountEl
+        drawerOpenCountEl,
+        drawerReadOnlyEl
       ),
       el(
         'div',
-        { className: 'ola-btn-row' },
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'ola-icon-btn',
-            title: '刷新批注',
-            onClick: () => refreshComments(),
-          },
-          ICONS.refresh()
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'ola-icon-btn',
-            title: '关闭 (Esc)',
-            onClick: () => closeDrawer(),
-          },
-          ICONS.close()
-        )
+        { className: 'ola-btn-row', style: { gap: '4px' } },
+        overlayToggleBtn,
+        langToggleBtn,
+        drawerRefreshBtn,
+        drawerCloseBtn
       )
     ),
     drawerFiltersEl,
@@ -2961,7 +3388,7 @@
         el('button', {
           type: 'button',
           className: 'ola-btn',
-          text: '← 返回批注列表',
+          text: t('backToList'),
           onClick: () => {
             state.tokenPanelOpen = false;
             state.lastCreatedToken = null;
@@ -2969,7 +3396,7 @@
           },
         })
       );
-      drawerFiltersEl.appendChild(el('span', { className: 'ola-chip', text: 'CLI Token 管理' }));
+      drawerFiltersEl.appendChild(el('span', { className: 'ola-chip', text: t('cliTokenMgmt') }));
       return;
     }
 
@@ -2979,7 +3406,8 @@
       el('button', {
         type: 'button',
         className: `ola-seg-btn${state.filterScope === 'all' ? ' ola-active' : ''}`,
-        text: '全部',
+        dataset: { testid: 'ola-scope-all' },
+        text: t('scopeAll'),
         onClick: () => {
           state.filterScope = 'all';
           renderDrawer();
@@ -2988,7 +3416,8 @@
       el('button', {
         type: 'button',
         className: `ola-seg-btn${state.filterScope === 'current' ? ' ola-active' : ''}`,
-        text: '当前视图',
+        dataset: { testid: 'ola-scope-current' },
+        text: t('scopeCurrent'),
         onClick: () => {
           state.filterScope = 'current';
           renderDrawer();
@@ -3002,6 +3431,7 @@
       el('button', {
         type: 'button',
         className: `ola-seg-btn${state.filterStatus === 'open' ? ' ola-active' : ''}`,
+        dataset: { testid: 'ola-status-open' },
         text: `Open (${state.counts.open_count || 0})`,
         onClick: () => {
           state.filterStatus = 'open';
@@ -3011,6 +3441,7 @@
       el('button', {
         type: 'button',
         className: `ola-seg-btn${state.filterStatus === 'resolved' ? ' ola-active' : ''}`,
+        dataset: { testid: 'ola-status-resolved' },
         text: `Resolved (${state.counts.resolved_count || 0})`,
         onClick: () => {
           state.filterStatus = 'resolved';
@@ -3026,14 +3457,14 @@
   function commentGroupInfo(c) {
     if (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') {
       const p = c.page || 0;
-      return { order: 0, sortKey: String(p).padStart(6, '0'), title: `PDF · 第 ${p} 页` };
+      return { order: 0, sortKey: String(p).padStart(6, '0'), title: t('groupPdfPage', { page: p }) };
     }
     if (c.target_type === 'image_file') {
       const fp = c.file_path || 'image';
-      return { order: 1, sortKey: fp.toLowerCase(), title: `图片 · ${fp}` };
+      return { order: 1, sortKey: fp.toLowerCase(), title: t('groupImage', { file: fp }) };
     }
     const fp = c.file_path || 'main.tex';
-    return { order: 2, sortKey: fp.toLowerCase(), title: `源码 · ${fp}` };
+    return { order: 2, sortKey: fp.toLowerCase(), title: t('groupSource', { file: fp }) };
   }
 
   function matchesCurrentView(c) {
@@ -3084,9 +3515,9 @@
         });
         state.isInlineEditing = false;
         if (res && res.comment) upsertLocalComment(res.comment);
-        showToast(`已更新 ${comment.short_id}`);
+        showToast(t('updatedToast', { id: comment.short_id }));
       } catch (err) {
-        showToast(`更新失败：${err.message}`);
+        showToast(t('updateFailed', { msg: err.message }));
       }
     };
 
@@ -3113,19 +3544,113 @@
         el('button', {
           type: 'button',
           className: 'ola-btn',
-          text: '取消',
+          dataset: { testid: 'ola-inline-cancel' },
+          text: t('cancel'),
           onClick: cancelEdit,
         }),
         el('button', {
           type: 'button',
           className: 'ola-btn ola-btn-primary',
-          text: '保存',
+          dataset: { testid: 'ola-inline-save' },
+          text: t('save'),
           onClick: saveEdit,
         })
       )
     );
     textNode.replaceWith(editorBox);
     editArea.focus();
+  }
+
+  function renderInlineReplyComposer(comment) {
+    const replyArea = el('textarea', {
+      className: 'ola-textarea',
+      placeholder: t('replyPlaceholder'),
+      dataset: { testid: 'ola-reply-input' },
+    });
+
+    let composing = false;
+    let sending = false;
+    replyArea.addEventListener('compositionstart', () => {
+      composing = true;
+    });
+    replyArea.addEventListener('compositionend', () => {
+      setTimeout(() => {
+        composing = false;
+      }, 20);
+    });
+
+    const cancelReply = () => {
+      state.activeReplyCommentId = null;
+      state.isInlineEditing = false;
+      renderDrawerBody();
+    };
+
+    const submitReply = async () => {
+      if (sending) return;
+      const body = replyArea.value.trim();
+      if (!body) {
+        replyArea.focus();
+        return;
+      }
+      sending = true;
+      try {
+        const res = await apiJson(`/projects/${projectId}/comments/${comment.id}/replies`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body }),
+        });
+        state.activeReplyCommentId = null;
+        state.isInlineEditing = false;
+        state.replyExpandOverrides.set(comment.id, true);
+        if (res && res.comment) upsertLocalComment(res.comment);
+        showToast(t('replyAddedToast', { id: comment.short_id }));
+      } catch (err) {
+        sending = false;
+        showToast(t('actionFailed', { msg: err.message }));
+      }
+    };
+
+    replyArea.addEventListener('keydown', (e) => {
+      if (e.isComposing || composing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelReply();
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || !e.shiftKey)) {
+        e.preventDefault();
+        submitReply();
+      }
+    });
+
+    const box = el(
+      'div',
+      {
+        className: 'ola-reply-composer',
+        dataset: { testid: 'ola-reply-composer' },
+        onClick: (e) => e.stopPropagation(),
+      },
+      replyArea,
+      el(
+        'div',
+        { className: 'ola-btn-row', style: { justifyContent: 'flex-end' } },
+        el('button', {
+          type: 'button',
+          className: 'ola-btn',
+          dataset: { testid: 'ola-reply-cancel' },
+          text: t('cancel'),
+          onClick: cancelReply,
+        }),
+        el('button', {
+          type: 'button',
+          className: 'ola-btn ola-btn-primary',
+          dataset: { testid: 'ola-reply-submit' },
+          text: t('send'),
+          onClick: submitReply,
+        })
+      )
+    );
+    setTimeout(() => replyArea.focus(), 10);
+    return box;
   }
 
   function renderCommentCard(c) {
@@ -3148,20 +3673,52 @@
       );
     }
     if (stale) {
-      metaChips.push(el('span', { className: 'ola-chip ola-chip-warn', text: '较早编译版本' }));
+      metaChips.push(
+        el('span', {
+          className: 'ola-chip ola-chip-warn',
+          dataset: { testid: 'ola-stale-chip' },
+          text: t('staleBuild'),
+        })
+      );
     }
 
     const textNode = el('div', { className: 'ola-card-text', text: c.comment });
+
+    const replyBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-icon-btn',
+        dataset: { testid: 'ola-card-reply' },
+        title: t('replyTitle'),
+        onClick: (e) => {
+          e.stopPropagation();
+          if (c._optimistic) return;
+          if (state.activeReplyCommentId === c.id) {
+            state.activeReplyCommentId = null;
+            state.isInlineEditing = false;
+          } else {
+            state.activeReplyCommentId = c.id;
+            state.isInlineEditing = true;
+            state.replyExpandOverrides.set(c.id, true);
+          }
+          renderDrawerBody();
+        },
+      },
+      ICONS.reply()
+    );
 
     const editBtn = el(
       'button',
       {
         type: 'button',
         className: 'ola-icon-btn',
-        title: '编辑',
+        dataset: { testid: 'ola-card-edit' },
+        title: t('editTitle'),
         onClick: (e) => {
           e.stopPropagation();
           if (c._optimistic) return;
+          state.activeReplyCommentId = null;
           startInlineEdit(cardEl, textNode, c);
         },
       },
@@ -3173,7 +3730,8 @@
       {
         type: 'button',
         className: 'ola-icon-btn ola-success',
-        title: c.status === 'open' ? '标为已解决' : '重新打开',
+        dataset: { testid: 'ola-card-resolve' },
+        title: c.status === 'open' ? t('resolveTitle') : t('reopenTitle'),
         onClick: async (e) => {
           e.stopPropagation();
           if (c._optimistic) return;
@@ -3185,9 +3743,13 @@
               body: JSON.stringify({}),
             });
             if (res && res.comment) upsertLocalComment(res.comment);
-            showToast(c.status === 'open' ? `已解决 ${c.short_id}` : `已重新打开 ${c.short_id}`);
+            showToast(
+              c.status === 'open'
+                ? t('resolvedToast', { id: c.short_id })
+                : t('reopenedToast', { id: c.short_id })
+            );
           } catch (err) {
-            showToast(`操作失败：${err.message}`);
+            showToast(t('actionFailed', { msg: err.message }));
           }
         },
       },
@@ -3199,14 +3761,15 @@
       {
         type: 'button',
         className: 'ola-icon-btn ola-danger',
-        title: '删除',
+        dataset: { testid: 'ola-card-delete' },
+        title: t('deleteTitle'),
         onClick: async (e) => {
           e.stopPropagation();
           if (c._optimistic) return;
           try {
             await apiJson(`/projects/${projectId}/comments/${c.id}`, { method: 'DELETE' });
             removeLocalComment(c.id);
-            showToast(`已删除 ${c.short_id}`, {
+            showToast(t('deletedToast', { id: c.short_id }), {
               duration: 5000,
               undoAction: async () => {
                 try {
@@ -3214,14 +3777,14 @@
                     method: 'POST',
                   });
                   if (restored && restored.comment) upsertLocalComment(restored.comment);
-                  showToast(`已撤销删除 ${c.short_id}`);
+                  showToast(t('restoredToast', { id: c.short_id }));
                 } catch (err) {
-                  showToast(`撤销失败：${err.message}`);
+                  showToast(t('undoFailed', { msg: err.message }));
                 }
               },
             });
           } catch (err) {
-            showToast(`删除失败：${err.message}`);
+            showToast(t('deleteFailed', { msg: err.message }));
           }
         },
       },
@@ -3234,11 +3797,11 @@
         'div',
         {
           className: 'ola-card-crop',
-          title: '点击查看大图与定位上下文',
+          title: t('clickCropTitle'),
           onClick: (e) => {
             e.stopPropagation();
             openLightbox({
-              title: `[${c.short_id}] ${c.target_type === 'pdf_region' ? `PDF 第 ${c.page} 页` : c.file_path}`,
+              title: `[${c.short_id}] ${c.target_type === 'pdf_region' ? t('pdfPageShort', { page: c.page }) : c.file_path}`,
               initialUrl: c.crop_url,
               cropUrl: c.crop_url,
               contextUrl: c.context_url,
@@ -3263,21 +3826,118 @@
           el('img', {
             src: rf.url,
             alt: `ref ${idx + 1}`,
-            title: '点击查看参考图',
+            title: t('clickRefTitle'),
             loading: 'lazy',
             onClick: (e) => {
               e.stopPropagation();
-              openLightbox({ title: `[${c.short_id}] 参考截图 #${idx + 1}`, initialUrl: rf.url });
+              openLightbox({
+                title: `[${c.short_id}] ${t('refPreviewTitle', { n: idx + 1 })}`,
+                initialUrl: rf.url,
+              });
             },
           })
         )
       );
     }
 
+    // Compact collapsible replies (takes ZERO space when c.replies is empty)
+    let repliesNode = null;
+    const replies = Array.isArray(c.replies) ? c.replies : [];
+    if (replies.length > 0) {
+      const defaultExpanded = replies.length <= 2;
+      const expanded = state.replyExpandOverrides.has(c.id)
+        ? state.replyExpandOverrides.get(c.id)
+        : defaultExpanded;
+      const countText =
+        replies.length === 1
+          ? t('repliesCountOne')
+          : t('repliesCountMany', { n: replies.length });
+      const toggleBtn = el('button', {
+        type: 'button',
+        className: 'ola-replies-toggle',
+        dataset: { testid: 'ola-replies-toggle' },
+        text: `${expanded ? '▾' : '▸'} ${countText}`,
+        onClick: (e) => {
+          e.stopPropagation();
+          state.replyExpandOverrides.set(c.id, !expanded);
+          renderDrawerBody();
+        },
+      });
+      const listEl = expanded
+        ? el(
+            'div',
+            { className: 'ola-replies-list', dataset: { testid: 'ola-replies-list' } },
+            ...replies.map((rep) => {
+              const delRepBtn = state.canWrite
+                ? el('button', {
+                    type: 'button',
+                    className: 'ola-reply-del',
+                    dataset: { testid: 'ola-reply-delete', replyId: rep.id },
+                    title: t('replyDeleteTitle'),
+                    text: '×',
+                    onClick: async (e) => {
+                      e.stopPropagation();
+                      try {
+                        const res = await apiJson(
+                          `/projects/${projectId}/comments/${c.id}/replies/${rep.id}`,
+                          { method: 'DELETE' }
+                        );
+                        if (res && res.comment) upsertLocalComment(res.comment);
+                        showToast(t('replyDeletedToast'));
+                      } catch (err) {
+                        showToast(t('actionFailed', { msg: err.message }));
+                      }
+                    },
+                  })
+                : null;
+              return el(
+                'div',
+                {
+                  className: 'ola-reply-item',
+                  dataset: { testid: 'ola-reply-item', replyId: rep.id },
+                  onClick: (e) => e.stopPropagation(),
+                },
+                el(
+                  'div',
+                  { className: 'ola-reply-head' },
+                  el(
+                    'span',
+                    null,
+                    el('span', { className: 'ola-reply-author', text: (rep.author && rep.author.name) || '' }),
+                    ' · ',
+                    formatRelTime(rep.created_at)
+                  ),
+                  delRepBtn
+                ),
+                el('div', { className: 'ola-reply-body', text: rep.body })
+              );
+            })
+          )
+        : null;
+      repliesNode = el(
+        'div',
+        { className: 'ola-replies-wrap', onClick: (e) => e.stopPropagation() },
+        toggleBtn,
+        listEl
+      );
+    }
+
+    const replyComposerNode =
+      state.canWrite && state.activeReplyCommentId === c.id
+        ? renderInlineReplyComposer(c)
+        : null;
+
     const resolutionNode =
       c.status === 'resolved' && c.resolution_note
-        ? el('div', { className: 'ola-card-resolution', text: `已解决备注：${c.resolution_note}` })
+        ? el('div', {
+            className: 'ola-card-resolution',
+            text: t('resolutionPrefix', { note: c.resolution_note }),
+          })
         : null;
+
+    const actionButtons = state.canWrite
+      ? [replyBtn, editBtn, resolveBtn, deleteBtn]
+      : [];
 
     const cardEl = el(
       'div',
@@ -3294,11 +3954,13 @@
         'div',
         { className: 'ola-card-top' },
         el('div', { className: 'ola-card-meta' }, ...metaChips),
-        el('div', { className: 'ola-card-actions' }, editBtn, resolveBtn, deleteBtn)
+        el('div', { className: 'ola-card-actions' }, ...actionButtons)
       ),
       bodyPreview,
       textNode,
       refsNode,
+      repliesNode,
+      replyComposerNode,
       resolutionNode,
       el(
         'div',
@@ -3330,14 +3992,11 @@
           'div',
           { className: 'ola-empty-state' },
           el('div', {
-            text:
-              state.filterStatus === 'open'
-                ? '当前没有未解决的批注。'
-                : '暂无已解决的历史批注。',
+            text: state.filterStatus === 'open' ? t('emptyOpen') : t('emptyResolved'),
           }),
           el('div', {
             style: { marginTop: '6px' },
-            text: 'PDF 图片/空白区可直接拖拽画框，文字上直接划词，跨文字框选可点「框选批注」(或按 B)；图片文件直接画框，.tex 源码直接选中。',
+            text: t('emptyHint'),
           })
         )
       );
@@ -3381,7 +4040,7 @@
       state.tokens = data.tokens || [];
       if (state.drawerOpen && state.tokenPanelOpen) renderTokenPanel();
     } catch (err) {
-      showToast(`加载 Token 失败：${err.message}`);
+      showToast(t('loadTokensFailed', { msg: err.message }));
     }
   }
 
@@ -3392,7 +4051,7 @@
       type: 'text',
       className: 'ola-input',
       value: `Local AGY (${state.projectName.slice(0, 24)})`,
-      placeholder: 'Token 备注名称',
+      placeholder: t('tokenNamePlaceholder'),
     });
 
     let scopeChoice = 'all';
@@ -3404,14 +4063,15 @@
           scopeChoice = e.target.value;
         },
       },
-      el('option', { value: 'all', text: '我可访问的全部项目（推荐）' }),
-      el('option', { value: 'current', text: `仅当前项目（${state.projectName}）` })
+      el('option', { value: 'all', text: t('tokenScopeAll') }),
+      el('option', { value: 'current', text: t('tokenScopeCurrent', { name: state.projectName }) })
     );
 
     const createBtn = el('button', {
       type: 'button',
       className: 'ola-btn ola-btn-primary',
-      text: '一键生成 CLI Token',
+      dataset: { testid: 'ola-token-create-btn' },
+      text: t('generateTokenBtn'),
       onClick: async () => {
         createBtn.disabled = true;
         try {
@@ -3428,9 +4088,9 @@
           });
           state.lastCreatedToken = res.token;
           await loadTokens();
-          showToast('CLI Token 已生成，请立即复制保存');
+          showToast(t('tokenCreatedToast'));
         } catch (err) {
-          showToast(`生成失败：${err.message}`);
+          showToast(t('createFailed', { msg: err.message }));
         } finally {
           createBtn.disabled = false;
         }
@@ -3443,10 +4103,10 @@
       el(
         'div',
         { className: 'ola-token-box' },
-        el('strong', { text: '生成个人 CLI Token' }),
+        el('strong', { text: t('createTokenHeading') }),
         el('div', {
           style: { fontSize: '11.5px', color: 'var(--ola-text-muted)' },
-          text: '后端仅保存加盐哈希；生成后仅完整展示一次，可随时吊销。',
+          text: t('createTokenDesc'),
         }),
         nameInput,
         scopeSel,
@@ -3461,9 +4121,9 @@
         el(
           'div',
           { className: 'ola-token-box', style: { borderColor: '#93c5fd', background: '#eff6ff' } },
-          el('strong', { text: '新 Token（仅显示一次）' }),
+          el('strong', { text: t('newTokenHeading') }),
           el('div', { className: 'ola-code-block', text: tok }),
-          el('div', { style: { fontSize: '11.5px', color: '#1e40af' }, text: '一键初始化命令：' }),
+          el('div', { style: { fontSize: '11.5px', color: '#1e40af' }, text: t('initCmdLabel') }),
           el('div', { className: 'ola-code-block', text: initCmd }),
           el(
             'div',
@@ -3471,14 +4131,14 @@
             el('button', {
               type: 'button',
               className: 'ola-btn ola-btn-primary',
-              text: '复制初始化命令',
-              onClick: () => copyText(initCmd, '已复制 ol-comments init 命令'),
+              text: t('copyInitCmd'),
+              onClick: () => copyText(initCmd, t('copiedInitCmd')),
             }),
             el('button', {
               type: 'button',
               className: 'ola-btn',
-              text: '仅复制 Token',
-              onClick: () => copyText(tok, '已复制 Token'),
+              text: t('copyTokenOnly'),
+              onClick: () => copyText(tok, t('copiedToken')),
             })
           )
         )
@@ -3486,17 +4146,17 @@
     }
 
     const listWrap = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } });
-    listWrap.appendChild(el('strong', { text: `已生效 Token (${state.tokens.length})` }));
+    listWrap.appendChild(el('strong', { text: t('activeTokensHeading', { n: state.tokens.length }) }));
 
     if (state.tokens.length === 0) {
       listWrap.appendChild(
         el('div', {
           style: { fontSize: '12px', color: 'var(--ola-text-muted)' },
-          text: '尚未创建 CLI Token。',
+          text: t('noTokensYet'),
         })
       );
     } else {
-      for (const t of state.tokens) {
+      for (const tkn of state.tokens) {
         listWrap.appendChild(
           el(
             'div',
@@ -3504,23 +4164,23 @@
             el(
               'div',
               { style: { minWidth: 0 } },
-              el('div', { style: { fontWeight: 600, fontSize: '12.5px' }, text: t.name }),
+              el('div', { style: { fontWeight: 600, fontSize: '12.5px' }, text: tkn.name }),
               el('div', {
                 style: { fontFamily: 'var(--ola-mono)', fontSize: '11px', color: 'var(--ola-text-muted)' },
-                text: `${t.token_prefix} · ${t.allowed_project_ids.length} 项目`,
+                text: t('tokenProjectCount', { prefix: tkn.token_prefix, n: tkn.allowed_project_ids.length }),
               })
             ),
             el('button', {
               type: 'button',
               className: 'ola-btn ola-btn-danger',
-              text: '吊销',
+              text: t('revokeBtn'),
               onClick: async () => {
                 try {
-                  await apiJson(`/tokens/${t.id}`, { method: 'DELETE' });
+                  await apiJson(`/tokens/${tkn.id}`, { method: 'DELETE' });
                   await loadTokens();
-                  showToast(`已吊销 Token：${t.name}`);
+                  showToast(t('revokedToast', { name: tkn.name }));
                 } catch (err) {
-                  showToast(`吊销失败：${err.message}`);
+                  showToast(t('revokeFailed', { msg: err.message }));
                 }
               },
             })
@@ -3539,7 +4199,7 @@
   async function copyText(text, successMsg) {
     try {
       await navigator.clipboard.writeText(text);
-      showToast(successMsg || '已复制到剪贴板');
+      showToast(successMsg || t('copiedClipboard'));
     } catch (_) {
       const ta = el('textarea', {
         style: { position: 'fixed', opacity: '0', pointerEvents: 'none' },
@@ -3549,7 +4209,7 @@
       ta.select();
       document.execCommand('copy');
       ta.remove();
-      showToast(successMsg || '已复制到剪贴板');
+      showToast(successMsg || t('copiedClipboard'));
     }
   }
 
@@ -3565,9 +4225,9 @@
       return `- [${c.short_id}] (${loc}): ${c.comment.replace(/\s+/g, ' ').slice(0, 120)}`;
     });
     return [
-      `请运行 \`ol-comments pull\` 拉取 Overleaf 项目「${state.projectName}」当前 ${openComments.length} 条未解决批注（包含 inbox.md 以及 crops / context / refs 图片）。`,
-      '请先通读 inbox.md 并查看对应的局部裁剪图与定位上下文图，按批注修改本地 LaTeX 源码/图片并确认无误后，再运行 `ol-comments resolve --all --note "已修改并同步"` 回写状态。',
-      summaryLines.length ? '\n当前批注概览：\n' + summaryLines.join('\n') : '',
+      t('aiPromptLine1', { name: state.projectName, n: openComments.length }),
+      t('aiPromptLine2'),
+      summaryLines.length ? t('aiPromptOverview') + summaryLines.join('\n') : '',
     ].join('\n');
   }
 
@@ -3585,10 +4245,10 @@
         {
           type: 'button',
           className: 'ola-btn ola-btn-primary',
-          onClick: () => copyText(buildAiPrompt(), '已复制给 AI 的处理指令'),
+          onClick: () => copyText(buildAiPrompt(), t('copiedAiPrompt')),
         },
         ICONS.copy(),
-        el('span', { text: '复制给 AI 指令' })
+        el('span', { text: t('copyAiPromptBtn') })
       )
     );
 
@@ -3603,7 +4263,7 @@
           },
         },
         ICONS.download(),
-        el('span', { text: '下载批注包 (.zip)' })
+        el('span', { text: t('downloadZipBtn') })
       )
     );
 
@@ -3621,40 +4281,43 @@
           },
         },
         ICONS.key(),
-        el('span', { text: 'CLI Token 设置' })
+        el('span', { text: t('cliTokenSettingsBtn') })
       )
     );
 
-    drawerFooterEl.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'ola-btn',
-          onClick: async () => {
-            if ((state.counts.open_count || 0) === 0) {
-              showToast('当前没有未解决批注');
-              return;
-            }
-            try {
-              const res = await apiJson(`/projects/${projectId}/comments/resolve-batch`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ all: true, resolution_note: 'Batch resolved in web UI' }),
-              });
-              for (const updated of res.comments || []) {
-                upsertLocalComment(updated);
+    if (state.canWrite) {
+      drawerFooterEl.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'ola-btn',
+            dataset: { testid: 'ola-resolve-all-btn' },
+            onClick: async () => {
+              if ((state.counts.open_count || 0) === 0) {
+                showToast(t('noOpenToResolve'));
+                return;
               }
-              showToast(`已将 ${res.resolved_count} 条批注标为已解决`);
-            } catch (err) {
-              showToast(`操作失败：${err.message}`);
-            }
+              try {
+                const res = await apiJson(`/projects/${projectId}/comments/resolve-batch`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ all: true, resolution_note: 'Batch resolved in web UI' }),
+                });
+                for (const updated of res.comments || []) {
+                  upsertLocalComment(updated);
+                }
+                showToast(t('batchResolvedToast', { n: res.resolved_count }));
+              } catch (err) {
+                showToast(t('actionFailed', { msg: err.message }));
+              }
+            },
           },
-        },
-        ICONS.check(),
-        el('span', { text: '全部标为已解决' })
-      )
-    );
+          ICONS.check(),
+          el('span', { text: t('resolveAllBtn') })
+        )
+      );
+    }
   }
 
   function renderDrawer() {
@@ -3682,6 +4345,7 @@
     state.tokenPanelOpen = false;
     state.lastCreatedToken = null;
     state.isInlineEditing = false;
+    state.activeReplyCommentId = null;
     setSpotlight(null);
     drawerBackdrop.classList.remove('ola-open');
     drawerEl.classList.remove('ola-open');
@@ -3786,6 +4450,10 @@
     getState: () => ({
       projectId: state.projectId,
       projectName: state.projectName,
+      lang: state.lang,
+      overlaysHidden: state.overlaysHidden,
+      accessLevel: state.accessLevel,
+      canWrite: state.canWrite,
       boxMode: state.boxMode,
       drawerOpen: state.drawerOpen,
       currentBuildFingerprint: state.currentBuildFingerprint,
@@ -3805,6 +4473,8 @@
     refreshComments,
     pollNow: () => refreshComments({ silent: true }),
     setBoxMode,
+    setLang,
+    setOverlaysHidden,
     openDrawer,
     closeDrawer,
     setBuildFingerprintForTest: (fp) => updateCompileMeta({ buildId: fp }),
