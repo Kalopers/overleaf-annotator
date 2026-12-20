@@ -1,6 +1,6 @@
 # Overleaf Annotator
 
-[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-orange.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Overleaf CE](https://img.shields.io/badge/Overleaf%20CE-6.3.4-47A141.svg)](https://github.com/overleaf/overleaf)
 [![Python CLI](https://img.shields.io/badge/CLI-Python%203.10%2B%20stdlib-3776AB.svg)](cli/ol_comments.py)
 
@@ -99,4 +99,4 @@ flowchart LR
 
 ## License
 
-MIT Non-Commercial License (MIT-NC) © 2026 Overleaf Annotator Contributors — free for personal, academic, and non-commercial use; commercial use requires prior written permission. See [LICENSE](LICENSE).
+MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`) © 2026 Overleaf Annotator Contributors — MIT-style permissive license for everyone except Anthropic, PBC and its affiliates. See [LICENSE](LICENSE).
