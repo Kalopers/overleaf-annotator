@@ -20,10 +20,11 @@
   - **`Ctrl+V` Reference Images**: Paste reference screenshots directly into any comment (auto-resized `<= 1600px` JPEG).
 - **Zero-Friction Review UX**:
   - **Draggable & Pinnable Composer**: Pin position for the session; subsequent selections update in-place preserving drafts and stay ready after submit.
-  - **Nested Box Safety**: Dragging `>= 6px` passes through old boxes, small boxes stay on top, hover spotlights the target, and nearby corner tags auto-relocate.
-  - **Zero-Reflow Floating Drawer**: Overlay drawer never squeezes Overleaf's 3-pane layout; 5s soft-delete `Undo`, CJK IME-safe, stale-build protection after recompile.
+  - **Collapsible Follow-Up Replies**: Zero extra clutter when empty; hover any card to reply inline (included in `ETag/304` sync, JSON export, and `inbox.md`).
+  - **Nested Box Safety & Quick Hide (`👁`)**: Dragging `>= 6px` passes through old boxes, small boxes stay on top, hover spotlights the target, nearby tags auto-relocate, and one click in the drawer header hides/shows all canvas boxes for clean PDF reading.
+  - **Zero-Reflow Floating Drawer & Bilingual UI (`EN / 中`)**: Overlay drawer never squeezes Overleaf's 3-pane layout; auto-detects `en`/`zh` with an instant header toggle, 5s soft-delete `Undo`, CJK IME-safe, stale-build protection after recompile.
   - **Cloudflare-Tunnel-Friendly Auto-Sync**: Revision-based `ETag` / `If-None-Match` (`304 Not Modified`, supports `W/` weak ETags) with 5s visibility polling + `focus` sync.
-- **Zero Webpack Rebuild & Strict Security**: 2-line Pug nonce injection (`strict-dynamic` CSP safe), same-origin Overleaf Cookie auth for web UI, salted-hashed scoped Bearer tokens for CLI (`401/403` everywhere including assets).
+- **Zero Webpack Rebuild & Strict Security**: 2-line Pug nonce injection (`strict-dynamic` CSP safe), same-origin Overleaf Cookie auth for web UI, salted-hashed scoped Bearer tokens for CLI (`401/403` everywhere including assets). Overleaf `readOnly` collaborators (and tokens created by them) can read comments/assets (`GET`) but are strictly blocked from mutations (`403 Read-only access`).
 
 <table>
   <tr>
@@ -55,20 +56,30 @@ docker compose exec overleaf /bin/bash -ce "cd /overleaf/services/web && node mo
 
 ## Local CLI & AI Coding Agent Loop
 
-[`cli/ol_comments.py`](cli/ol_comments.py) uses **Python 3.10+ stdlib only** (Linux/macOS/Windows). Generate a personal CLI Token inside Overleaf's **Comments** drawer, then bind your paper workspace once:
+[`cli/ol_comments.py`](cli/ol_comments.py) uses **Python 3.10+ stdlib only** (Linux/macOS/Windows) and installs cleanly via `pip` or `uv`:
 
 ```bash
-# Bind once (keep --out outside any Overleaf sync directory)
-ol-comments init --url https://overleaf.example.com --token olc_xxxx --out ../ol-comments-inbox
+pip install ./cli
+# or: uv tool install "git+https://github.com/Kalopers/overleaf-annotator.git#subdirectory=cli"
+```
 
-# Pull inbox.md + inbox.json + HD crops/ + context/ + refs/ for your AI coding agent
-ol-comments pull
+Generate a personal CLI Token inside Overleaf's **Comments** drawer (or reuse an existing `overleaf-sync` `.olauth` file via `--auth-file`), then bind your workspace once:
+
+```bash
+# Bind once with token (keep --out outside any Overleaf sync directory)
+ol-comments init --url https://overleaf.example.com --token olc_xxxx --out ../ol-comments-inbox
+# Or reuse overleaf-sync .olauth (reads server + cookies automatically)
+ol-comments init --auth-file ~/.olauth --out ../ol-comments-inbox
+
+# Pull inbox.md + inbox.json + HD crops/ + context/ + refs/ (--copy copies AI prompt to clipboard)
+ol-comments pull --copy
 
 # Resolve after fixing & syncing (open browser tabs auto-sync within seconds)
 ol-comments resolve c01 c02 --note "Updated Figure 1 font size and tightened Intro"
 ```
 
-**Decoupled `overleaf-sync` (`ols`) plugin mode**: `cli/ols-comments` (and `ols-comments.bat`) automatically consumes `OLS_SERVER_URL`, `OLS_PROJECT_ID`, `OLS_PROJECT_NAME`, `OLS_LOCAL_PATH` (writes output safely outside the sync folder), and `OLS_AUTH_FILE` (supports both API token and Overleaf session cookies) with zero `.ol-comments.json` required.
+- **Ready-to-use Agent Skill**: Copy [`skills/overleaf-annotator/SKILL.md`](skills/overleaf-annotator/SKILL.md) into your Antigravity / Claude Code / Cursor skills folder for an automated `ols -r` → `ol-comments pull` → inspect images → edit → `ol-comments resolve` loop.
+- **Decoupled `overleaf-sync` (`ols`) plugin mode**: `ols-comments` automatically consumes `OLS_SERVER_URL`, `OLS_PROJECT_ID`, `OLS_PROJECT_NAME`, `OLS_LOCAL_PATH` (output placed outside the sync folder), and `OLS_AUTH_FILE` (supports API tokens and `overleaf-sync` `.olauth` JSON) with zero `.ol-comments.json` required.
 
 ## Architecture
 

@@ -123,6 +123,7 @@ async function run() {
     const reviewerCtx = await browser.newContext({
       viewport: { width: 1440, height: 900 },
       deviceScaleFactor: 1,
+      locale: 'en-US',
     });
     const page = await reviewerCtx.newPage();
 
@@ -176,6 +177,8 @@ async function run() {
     await page.goto(`${BASE_URL}/project/${projectId}`, { waitUntil: 'domcontentloaded' });
     await page.evaluate(() => {
       localStorage.removeItem('ola:boxMode:v1');
+      localStorage.removeItem('ola:lang:v1');
+      localStorage.removeItem('ola:hideOverlays:v1');
       sessionStorage.removeItem('ola:composerPin:v1');
     });
 
@@ -562,7 +565,7 @@ with Image.open(sys.argv[1]) as im:
       };
     });
     assert.equal(idleCheck.marker, 'pinned-dom-identity-ok', 'Pinned Composer must stay open in-place after submit!');
-    assert(/已添加 c\d+ · 继续框选或划词可新建/.test(idleCheck.idleText), `Unexpected idle text: "${idleCheck.idleText}"`);
+    assert(/(Added|已添加) c\d+/.test(idleCheck.idleText), `Unexpected idle text: "${idleCheck.idleText}"`);
     assert.equal(idleCheck.taVal, '', 'Textarea should clear in idle state after submit');
     assert.equal(idleCheck.submitDisabled, true, 'Submit button should be disabled in idle state');
     log(`Pinned post-submit idle state verified: "${idleCheck.idleText}"`);
@@ -839,9 +842,9 @@ with Image.open(sys.argv[1]) as im:
     log(`Unpinning closed idle composer & restored follow-selection placement (${Math.round(unpinnedBox.x)}, ${Math.round(unpinnedBox.y)})!`);
 
     // -----------------------------------------------------------------------
-    // 6. Floating Drawer (0 Reflow) + Soft Delete 5s Undo + Recompile Stale Build Protection
+    // 6. Floating Drawer (0 Reflow) + i18n (EN/中) + Overlay Eye Toggle (👁) + Collapsible Replies + Soft Delete 5s Undo + Recompile Stale Build Protection
     // -----------------------------------------------------------------------
-    log('Testing drawer (0 reflow), soft delete 5s Undo, and recompile stale build protection...');
+    log('Testing drawer (0 reflow), i18n EN/zh toggle, canvas overlay eye toggle, collapsible replies, soft delete 5s Undo, and recompile stale build protection...');
     const pdfWidthBefore = (await page.locator('.pdf-viewer').boundingBox()).width;
     await page.locator('[data-testid="ola-launcher"]').click();
     await page.waitForTimeout(250);
@@ -849,9 +852,95 @@ with Image.open(sys.argv[1]) as im:
     assert.equal(Math.round(pdfWidthBefore), Math.round(pdfWidthAfter), 'Drawer must not squeeze PDF pane');
     assert.equal(await page.locator('.ola-card').count(), 4, 'Expected 4 open cards in drawer');
 
+    // 6a. i18n auto-detect (en-US -> en) + manual EN/中 toggle
+    const initLangState = await page.evaluate(() => window.__overleafAnnotator.getState().lang);
+    assert.equal(initLangState, 'en', `Expected auto-detected lang='en' in en-US Chromium, got '${initLangState}'`);
+    assert.equal((await page.locator('[data-testid="ola-pdf-box-btn"]').innerText()).trim(), 'Box Select');
+    assert.equal((await page.locator('[data-testid="ola-scope-all"]').innerText()).trim(), 'All');
+
+    await page.locator('[data-testid="ola-lang-toggle"]').click();
+    await page.waitForTimeout(120);
+    assert.equal(await page.evaluate(() => window.__overleafAnnotator.getState().lang), 'zh');
+    assert.equal(await page.evaluate(() => localStorage.getItem('ola:lang:v1')), 'zh');
+    assert.equal((await page.locator('[data-testid="ola-pdf-box-btn"]').innerText()).trim(), '框选批注');
+    assert.equal((await page.locator('[data-testid="ola-scope-all"]').innerText()).trim(), '全部');
+
+    await page.locator('[data-testid="ola-lang-toggle"]').click();
+    await page.waitForTimeout(120);
+    assert.equal(await page.evaluate(() => window.__overleafAnnotator.getState().lang), 'en');
+    assert.equal((await page.locator('[data-testid="ola-pdf-box-btn"]').innerText()).trim(), 'Box Select');
+    log('i18n auto-detect (en) + live EN/zh toggle verified!');
+
+    // 6b. Canvas Overlay Visibility Eye Toggle (👁) + localStorage persistence
+    const pinDisplayBefore = await page.evaluate(() => {
+      const pin = document.querySelector('.pdfViewer .ola-page-layer .ola-box-pin');
+      return pin ? getComputedStyle(pin).display : 'missing';
+    });
+    assert.notEqual(pinDisplayBefore, 'none', `Expected visible PDF box pin before eye toggle, got ${pinDisplayBefore}`);
+    assert.notEqual(pinDisplayBefore, 'missing', 'Expected at least 1 PDF box pin before eye toggle');
+
+    await page.locator('[data-testid="ola-overlay-toggle"]').click();
+    await page.waitForTimeout(120);
+    const hiddenCheck = await page.evaluate(() => {
+      const pin = document.querySelector('.pdfViewer .ola-page-layer .ola-box-pin');
+      return {
+        stateHidden: window.__overleafAnnotator.getState().overlaysHidden,
+        lsVal: localStorage.getItem('ola:hideOverlays:v1'),
+        htmlClass: document.documentElement.classList.contains('ola-overlays-hidden'),
+        display: pin ? getComputedStyle(pin).display : 'missing',
+      };
+    });
+    assert.equal(hiddenCheck.stateHidden, true);
+    assert.equal(hiddenCheck.lsVal, '1');
+    assert.equal(hiddenCheck.htmlClass, true);
+    assert.equal(hiddenCheck.display, 'none', 'Eye toggle must hide canvas box pins');
+
+    await page.locator('[data-testid="ola-overlay-toggle"]').click();
+    await page.waitForTimeout(120);
+    const restoredDisplay = await page.evaluate(() => {
+      const pin = document.querySelector('.pdfViewer .ola-page-layer .ola-box-pin');
+      return {
+        stateHidden: window.__overleafAnnotator.getState().overlaysHidden,
+        display: pin ? getComputedStyle(pin).display : 'missing',
+      };
+    });
+    assert.equal(restoredDisplay.stateHidden, false);
+    assert.notEqual(restoredDisplay.display, 'none', 'Second eye toggle click must show canvas box pins again');
+    log('Canvas overlay eye toggle (hide/show + localStorage) verified!');
+
+    // 6c. Lightweight Collapsible Replies (zero footprint when empty, add/collapse/delete + revision bump)
+    const firstCardForReply = page.locator('.ola-card').first();
+    assert.equal(await firstCardForReply.locator('.ola-replies-wrap').count(), 0, 'Card with 0 replies must have zero reply DOM footprint');
+    await firstCardForReply.hover();
+    await firstCardForReply.locator('[data-testid="ola-card-reply"]').click();
+    await page.waitForSelector('[data-testid="ola-reply-input"]', { timeout: 3000 });
+    await page.locator('[data-testid="ola-reply-input"]').fill('Agreed — please bump label font to 10pt bold.');
+    await page.locator('[data-testid="ola-reply-submit"]').click();
+    await page.waitForSelector('[data-testid="ola-reply-item"]', { timeout: 5000 });
+    assert.equal(await firstCardForReply.locator('[data-testid="ola-reply-item"]').count(), 1);
+
+    // Add a second reply, test collapse/expand toggle, then delete the second reply
+    await firstCardForReply.hover();
+    await firstCardForReply.locator('[data-testid="ola-card-reply"]').click();
+    await page.waitForSelector('[data-testid="ola-reply-input"]', { timeout: 3000 });
+    await page.locator('[data-testid="ola-reply-input"]').fill('Temporary duplicate follow-up');
+    await page.locator('[data-testid="ola-reply-submit"]').click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="ola-reply-item"]').length === 2, { timeout: 5000 });
+
+    await firstCardForReply.locator('[data-testid="ola-replies-toggle"]').click();
+    await page.waitForSelector('[data-testid="ola-replies-list"]', { state: 'detached', timeout: 3000 });
+    await firstCardForReply.locator('[data-testid="ola-replies-toggle"]').click();
+    await page.waitForSelector('[data-testid="ola-replies-list"]', { timeout: 3000 });
+
+    const secondReply = firstCardForReply.locator('[data-testid="ola-reply-item"]').nth(1);
+    await secondReply.hover();
+    await secondReply.locator('[data-testid="ola-reply-delete"]').click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="ola-reply-item"]').length === 1, { timeout: 5000 });
+    log('Collapsible Replies (add, collapse/expand, delete) verified!');
+
     const lastCard = page.locator('.ola-card').last();
     await lastCard.hover();
-    await lastCard.locator('button[title="删除"]').click();
+    await lastCard.locator('[data-testid="ola-card-delete"]').click();
     await page.waitForSelector('.ola-toast-undo', { timeout: 5000 });
     await page.waitForTimeout(150);
     assert.equal(await page.locator('.ola-card').count(), 3, 'Card should disappear on soft delete');
@@ -881,15 +970,15 @@ with Image.open(sys.argv[1]) as im:
 
     await page.locator('[data-testid="ola-launcher"]').click();
     await page.waitForTimeout(250);
-    assert((await page.locator('.ola-drawer .ola-chip-warn:has-text("较早编译版本")').count()) >= 2, 'Expected stale build badges');
+    assert((await page.locator('.ola-drawer [data-testid="ola-stale-chip"]').count()) >= 2, 'Expected stale build badges');
 
     // -----------------------------------------------------------------------
-    // 7. CLI Token + Security Boundaries + Zero CSP/JS Errors
+    // 7. CLI Token + Security Boundaries + Read-Only Collaborator Enforcement (403 Read-only access)
     // -----------------------------------------------------------------------
-    log('Generating CLI token and verifying security boundaries...');
+    log('Generating CLI token and verifying security & read-only boundaries...');
     await page.locator('[data-testid="ola-token-settings-btn"]').click();
-    await page.waitForSelector('button:has-text("一键生成 CLI Token")', { timeout: 5000 });
-    await page.locator('button:has-text("一键生成 CLI Token")').click();
+    await page.waitForSelector('[data-testid="ola-token-create-btn"]', { timeout: 5000 });
+    await page.locator('[data-testid="ola-token-create-btn"]').click();
     await page.waitForSelector('.ola-code-block', { timeout: 5000 });
     const rawToken = (await page.locator('.ola-code-block').first().innerText()).trim();
 
@@ -902,7 +991,7 @@ with Image.open(sys.argv[1]) as im:
     assert.equal(byType.image_file.file_path, 'figures/overview.png');
     assert.equal(byType.tex_selection.file_path, 'main.tex');
 
-    // Security checks
+    // Security checks (unauthenticated + wrong-project token + token endpoint blocked for Bearer)
     assert.equal((await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments`)).status, 401);
     assert.equal((await fetch(`${BASE_URL}${byType.pdf_region.crop_url}`)).status, 401);
     assert.equal(
@@ -918,6 +1007,7 @@ with Image.open(sys.argv[1]) as im:
       403
     );
 
+    // 7a. Unauthorized outsider -> strictly 403 on comments & assets
     const outsiderCtx = await browser.newContext();
     const outsiderPage = await outsiderCtx.newPage();
     await login(outsiderPage, OUTSIDER_EMAIL, OUTSIDER_PASS);
@@ -930,7 +1020,181 @@ with Image.open(sys.argv[1]) as im:
     );
     assert.equal(outStatus.comments, 403);
     assert.equal(outStatus.asset, 403);
-    await outsiderCtx.close();
+
+    // 7b. Real Overleaf Read-Only Collaborator (via native Overleaf invite -> accept -> remove!)
+    log('Testing real Overleaf readOnly collaborator write protection (403 Read-only access)...');
+    const outsiderUserId = await outsiderPage.evaluate(() => {
+      return document.querySelector('meta[name="ol-user_id"]')?.content || null;
+    });
+
+    // Owner sends real Overleaf readOnly invite to outsider
+    const inviteRes = await page.evaluate(
+      async ({ pid, email }) => {
+        const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+        const r = await fetch(`/project/${pid}/invite`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Csrf-Token': csrf },
+          body: JSON.stringify({ email, privileges: 'readOnly' }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      },
+      { pid: projectId, email: OUTSIDER_EMAIL }
+    );
+    assert.equal(inviteRes.status, 200, `Invite readOnly collaborator failed: ${JSON.stringify(inviteRes)}`);
+
+    try {
+      // Outsider reloads /project, reads the in-app invite notification token, and accepts it via Overleaf's real accept endpoint!
+      await outsiderPage.goto(`${BASE_URL}/project`, { waitUntil: 'networkidle' });
+      const accepted = await outsiderPage.evaluate(async (pid) => {
+        const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+        let inviteToken = null;
+        // Check ol-notifications meta JSON or rendered notification links
+        const notifMeta = document.querySelector('meta[name="ol-notifications"]')?.content;
+        if (notifMeta) {
+          try {
+            const list = JSON.parse(notifMeta);
+            const hit = (list || []).find((n) => n?.messageOpts?.projectId === pid && n?.messageOpts?.token);
+            if (hit) inviteToken = hit.messageOpts.token;
+          } catch (_) {}
+        }
+        if (!inviteToken) {
+          const link = document.querySelector(`a[href*="/project/${pid}/invite/token/"]`);
+          const m = link?.getAttribute('href')?.match(/\/invite\/token\/([^/?#]+)/);
+          if (m) inviteToken = m[1];
+        }
+        if (!inviteToken) return { ok: false, reason: 'no invite token in notifications' };
+
+        const r = await fetch(`/project/${pid}/invite/token/${inviteToken}/accept`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Csrf-Token': csrf, Accept: 'application/json' },
+          body: JSON.stringify({ token: inviteToken }),
+        });
+        return { ok: r.ok || r.status === 204 || r.status === 302, status: r.status };
+      }, projectId);
+      assert(accepted.ok, `Accept readOnly invite failed: ${JSON.stringify(accepted)}`);
+
+      await outsiderPage.goto(`${BASE_URL}/project/${projectId}`, { waitUntil: 'domcontentloaded' });
+      await outsiderPage.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
+      await outsiderPage.waitForTimeout(800);
+
+      const roCheck = await outsiderPage.evaluate(
+        async ({ pid, cid, cropUrl }) => {
+          const getComments = await fetch(`/_annotator/api/projects/${pid}/comments`);
+          const commentsBody = await getComments.json();
+          const getAsset = await fetch(cropUrl);
+
+          const postComment = await fetch(`/_annotator/api/projects/${pid}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target_type: 'tex_selection', file_path: 'main.tex', start_line: 1, comment: 'Should be blocked' }),
+          });
+          const patchComment = await fetch(`/_annotator/api/projects/${pid}/comments/${cid}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ comment: 'Should be blocked' }),
+          });
+          const delComment = await fetch(`/_annotator/api/projects/${pid}/comments/${cid}`, {
+            method: 'DELETE',
+          });
+          const resolveComment = await fetch(`/_annotator/api/projects/${pid}/comments/${cid}/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ resolution_note: 'Should be blocked' }),
+          });
+          const reopenComment = await fetch(`/_annotator/api/projects/${pid}/comments/${cid}/reopen`, {
+            method: 'POST',
+          });
+          const postReply = await fetch(`/_annotator/api/projects/${pid}/comments/${cid}/replies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body: 'Should be blocked' }),
+          });
+
+          // Create a CLI token as readOnly user -> must NOT escalate write permissions!
+          const tokRes = await fetch('/_annotator/api/tokens', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'RO test token', project_ids: [pid], current_project_id: pid }),
+          });
+          const tokData = await tokRes.json();
+          const roCliToken = tokData?.token?.token || null;
+
+          return {
+            getCommentsStatus: getComments.status,
+            accessLevel: commentsBody.access_level,
+            canWrite: commentsBody.can_write,
+            getAssetStatus: getAsset.status,
+            postCommentStatus: postComment.status,
+            postCommentDetail: (await postComment.json()).detail,
+            patchStatus: patchComment.status,
+            deleteStatus: delComment.status,
+            resolveStatus: resolveComment.status,
+            reopenStatus: reopenComment.status,
+            postReplyStatus: postReply.status,
+            roCliToken,
+            roTokId: tokData?.token?.id || null,
+          };
+        },
+        { pid: projectId, cid: byType.pdf_region.id, cropUrl: byType.pdf_region.crop_url }
+      );
+      log(`Read-Only collaborator check: ${JSON.stringify({ ...roCheck, roCliToken: roCheck.roCliToken ? 'olc_***' : null })}`);
+      assert.equal(roCheck.getCommentsStatus, 200);
+      assert.equal(roCheck.getAssetStatus, 200);
+      assert.equal(roCheck.accessLevel, 'readOnly');
+      assert.equal(roCheck.canWrite, false);
+      assert.equal(roCheck.postCommentStatus, 403);
+      assert(String(roCheck.postCommentDetail || '').includes('Read-only'), `Expected Read-only detail, got ${roCheck.postCommentDetail}`);
+      assert.equal(roCheck.patchStatus, 403);
+      assert.equal(roCheck.deleteStatus, 403);
+      assert.equal(roCheck.resolveStatus, 403);
+      assert.equal(roCheck.reopenStatus, 403);
+      assert.equal(roCheck.postReplyStatus, 403);
+
+      // Verify readOnly user's UI shows Read-only badge and hides destructive card buttons
+      await outsiderPage.locator('[data-testid="ola-launcher"]').click();
+      await outsiderPage.waitForSelector('[data-testid="ola-readonly-badge"]', { state: 'visible', timeout: 3000 });
+      assert.equal(await outsiderPage.locator('[data-testid="ola-card-delete"]').count(), 0);
+      assert.equal(await outsiderPage.locator('[data-testid="ola-resolve-all-btn"]').count(), 0);
+
+      // Verify readOnly CLI token can GET (200) but gets 403 on resolve!
+      if (roCheck.roCliToken) {
+        const roTokGet = await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments`, {
+          headers: { Authorization: `Bearer ${roCheck.roCliToken}` },
+        });
+        assert.equal(roTokGet.status, 200);
+        const roTokResolve = await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments/${byType.pdf_region.id}/resolve`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${roCheck.roCliToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resolution_note: 'Attempt privilege escalation' }),
+        });
+        assert.equal(roTokResolve.status, 403, 'Read-only CLI token must be blocked from writing');
+        await outsiderPage.evaluate(async (tid) => {
+          await fetch(`/_annotator/api/tokens/${tid}`, { method: 'DELETE' });
+        }, roCheck.roTokId);
+      }
+      log('Read-Only collaborator (Cookie + CLI Token) write protection verified!');
+    } finally {
+      // Remove outsider collaborator & any pending invites cleanly
+      await page.evaluate(
+        async ({ pid, uid, invId }) => {
+          const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+          if (uid) {
+            await fetch(`/project/${pid}/users/${uid}`, {
+              method: 'DELETE',
+              headers: { 'X-Csrf-Token': csrf },
+            });
+          }
+          if (invId) {
+            await fetch(`/project/${pid}/invite/${invId}`, {
+              method: 'DELETE',
+              headers: { 'X-Csrf-Token': csrf },
+            });
+          }
+        },
+        { pid: projectId, uid: outsiderUserId, invId: inviteRes.body?.invite?._id || null }
+      );
+      await outsiderCtx.close();
+    }
 
     // Return from token panel to live drawer list for ETag/304 auto-sync check
     await page.evaluate(() => window.__overleafAnnotator.openDrawer());
@@ -974,11 +1238,11 @@ with Image.open(sys.argv[1]) as im:
     // Frontend silent poll skips cleanly while user is inline-editing a card
     const firstCard = page.locator('.ola-card').first();
     await firstCard.hover();
-    await firstCard.locator('button[title="编辑"]').click();
+    await firstCard.locator('[data-testid="ola-card-edit"]').click();
     await page.waitForSelector('.ola-card textarea', { timeout: 3000 });
     const pollEditRes = await page.evaluate(() => window.__overleafAnnotator.pollNow());
     assert.equal(pollEditRes, 'skipped', `Expected pollNow() -> 'skipped' while inline editing, got ${pollEditRes}`);
-    await page.locator('.ola-card button:has-text("取消")').click();
+    await page.locator('[data-testid="ola-inline-cancel"]').click();
     await page.waitForSelector('.ola-card textarea', { state: 'detached', timeout: 3000 });
     log('ETag 304 (exact & weak W/) + inline-edit sync guard verified!');
 
@@ -1000,10 +1264,19 @@ with Image.open(sys.argv[1]) as im:
       execFileSync(bin, args, { cwd, env: envOverride, encoding: 'utf8' });
 
     runCli(['init', '--url', BASE_URL, '--token', rawToken, '--out', '../pulled-inbox']);
-    const pullOut = runCli(['pull']);
-    log(`CLI pull:\n${pullOut.trim()}`);
+    const pullOut = runCli(['pull', '--copy']);
+    log(`CLI pull --copy:\n${pullOut.trim()}`);
+    assert(
+      pullOut.includes('Copied AI prompt to clipboard') || pullOut.includes('--- AI PROMPT ---'),
+      `Expected --copy clipboard output or fallback prompt, got: ${pullOut}`
+    );
 
     const inboxMd = fs.readFileSync(path.join(outDir, 'inbox.md'), 'utf8');
+    assert(inboxMd.includes('- **Replies:**'), 'Expected Replies section in inbox.md');
+    assert(inboxMd.includes('bump label font to 10pt bold'), 'Expected reply body in inbox.md');
+    const inboxJson1 = JSON.parse(fs.readFileSync(path.join(outDir, 'inbox.json'), 'utf8'));
+    const repliedComment = (inboxJson1.comments || []).find((c) => (c.replies || []).length > 0);
+    assert(repliedComment && repliedComment.replies[0].body.includes('10pt bold'), 'Expected reply in inbox.json');
     const pathMatches = [...inboxMd.matchAll(/^- (?:Crop|Context|Reference): (.+)$/gm)].map((m) => m[1].trim());
     assert(pathMatches.length >= 5, `Expected >=5 asset paths, got ${pathMatches.length}`);
 
@@ -1113,6 +1386,37 @@ for p in paths:
     const olsCookieListRaw = runCli(['list', '--json'], olsWorkspace, olsCookieEnv, OLS_CLI_BIN);
     const olsCookieList = JSON.parse(olsCookieListRaw);
     assert.equal((olsCookieList.comments || []).length, 2, `Expected 2 open comments via OLS_AUTH_FILE cookie auth, got ${(olsCookieList.comments || []).length}`);
+    // Subtest C: Real overleaf-sync 2.0.1 `.olauth` schema (`{"version": 2, "server": ..., "cookies": {"overleaf.sid": ...}, "csrf": ...}`) + `--auth-file` flag on init/projects/pull/list!
+    const olauthWorkspace = path.join(tmpBase, 'olauth-paper');
+    const olauthHome = path.join(tmpBase, 'olauth-empty-home');
+    fs.mkdirSync(olauthWorkspace, { recursive: true });
+    fs.mkdirSync(olauthHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(olauthWorkspace, '.olsync-state.json'),
+      JSON.stringify({ projectName: DEMO_PROJECT_NAME })
+    );
+    const cookieDict = Object.fromEntries(browserCookies.map((c) => [c.name, c.value]));
+    const realOlauthPath = path.join(tmpBase, '.olauth');
+    fs.writeFileSync(
+      realOlauthPath,
+      JSON.stringify({
+        version: 2,
+        server: BASE_URL,
+        cookies: cookieDict,
+        csrf: 'e2e-dummy-csrf-token',
+      })
+    );
+    const olauthEnv = { ...process.env, HOME: olauthHome };
+    // `init --auth-file` WITHOUT `--url` or `--token` must extract `server` & cookies from .olauth and remember `auth_file`!
+    const olauthInitOut = runCli(['init', '--auth-file', realOlauthPath, '--out', '../olauth-inbox'], olauthWorkspace, olauthEnv, CLI_BIN);
+    assert(olauthInitOut.includes('Bound auth file'), `Expected Bound auth file in init output: ${olauthInitOut}`);
+    const olauthProjectsJson = JSON.parse(runCli(['projects', '--auth-file', realOlauthPath, '--json'], olauthWorkspace, olauthEnv, CLI_BIN));
+    assert((olauthProjectsJson.projects || []).some((p) => p.project_id === projectId), 'Expected demo project via .olauth projects');
+    // Zero-arg pull using remembered `auth_file` in `.ol-comments.json`!
+    const olauthPullOut = runCli(['pull'], olauthWorkspace, olauthEnv, CLI_BIN);
+    assert(olauthPullOut.includes('Pulled 2 comment(s)'), `Expected 2 comments pulled via remembered .olauth: ${olauthPullOut}`);
+    log('Real overleaf-sync 2.0.1 .olauth ("server" key + cookies) & --auth-file persistence verified!');
+
     log('ols-comments OLS_* plugin protocol verified (both token & Overleaf session cookie auth, output safely outside sync dir)!');
 
     // Final CSP & console error check before closing reviewer context

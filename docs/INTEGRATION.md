@@ -78,6 +78,7 @@ services:
 - **Upload size**: `30-annotator.conf` sets `client_max_body_size 32m` for `/_annotator/` to accommodate screenshots and reference photos. Make sure your outer reverse proxy allows at least `20m–32m` bodies (Cloudflare Free supports up to 100 MB).
 - **Real-time sync**: Multi-user auto-sync uses standard HTTP `ETag` / `If-None-Match` (`304 Not Modified`, tolerant of proxy `W/` weak ETags) rather than WebSockets or SSE, so it works reliably behind Cloudflare Tunnel and corporate proxies without idle-timeout disconnects.
 - **HTTPS Cookie setting**: Behind HTTPS, keep `OVERLEAF_BEHIND_PROXY=true` and `OVERLEAF_SECURE_COOKIE=true` as recommended by Overleaf.
+- **Permissions & Token Scope**: The sidecar enforces Overleaf's per-project `accessLevel`: `owner`, `readAndWrite`, and `review` members have full comment/reply/resolve access, whereas `readOnly` collaborators can view comments and assets (`GET`) but receive `403 Read-only access` on all write endpoints. Personal CLI tokens store only salted PBKDF2-SHA256 hashes, are scoped to explicitly authorized project IDs, and inherit each project's `accessLevel` at creation time (so a `readOnly` collaborator cannot escalate privileges via CLI token; note that changing a collaborator's Overleaf role later requires revoking old tokens if they previously had write access).
 
 ---
 
