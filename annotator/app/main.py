@@ -1,0 +1,613 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+
+from .auth import (
+    AuthPrincipal,
+    authenticate_request,
+    close_http_client,
+    create_api_token,
+    fetch_overleaf_user_projects,
+    list_user_tokens,
+    require_cookie_principal,
+    require_project_access,
+    revoke_user_token,
+)
+from .config import MAX_REF_IMAGES, STATIC_DIR
+from .db import (
+    allocate_short_id,
+    batch_resolve_comments,
+    find_comment,
+    get_project_comment_counts,
+    get_project_names,
+    get_project_revision,
+    init_db,
+    insert_comment,
+    list_comments,
+    restore_comment,
+    soft_delete_comment,
+    update_comment,
+    upsert_project,
+)
+from .export import build_export_payload, build_export_zip_bytes
+from .models import (
+    BatchResolvePayload,
+    CommentCreatePayload,
+    CommentUpdatePayload,
+    PdfPrefetchPayload,
+    ResolvePayload,
+    TokenCreatePayload,
+)
+from .pdf_hd import (
+    await_hd_for_asset,
+    await_hd_for_project,
+    fetch_or_get_cached_pdf,
+    schedule_hd_crop_upgrade,
+    validate_pdf_url,
+)
+from .storage import (
+    decode_base64_image,
+    ensure_valid_project_id,
+    media_type_for_filename,
+    resolve_asset_path,
+    save_image_asset,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+    await close_http_client()
+
+
+app = FastAPI(
+    title="Overleaf Annotator Sidecar",
+    version="1.0.0",
+    docs_url=None,
+    redoc_url=None,
+    lifespan=lifespan,
+)
+
+
+@app.middleware("http")
+async def add_security_and_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/me")
+async def get_me(principal: AuthPrincipal = Depends(authenticate_request)) -> dict[str, Any]:
+    return {
+        "user": {
+            "id": principal.user_id,
+            "name": principal.user_name,
+            "email": principal.user_email,
+        },
+        "auth_mode": principal.auth_mode,
+    }
+
+
+@app.get("/api/projects")
+async def get_projects(
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    if principal.auth_mode == "cookie":
+        ol_projects = await fetch_overleaf_user_projects(principal.cookie_header or "")
+        pids = [p["project_id"] for p in ol_projects]
+        counts = get_project_comment_counts(pids)
+        result = []
+        for p in ol_projects:
+            c = counts.get(p["project_id"], {})
+            result.append(
+                {
+                    "project_id": p["project_id"],
+                    "name": p["name"],
+                    "access_level": p["access_level"],
+                    "open_count": c.get("open_count", 0),
+                    "resolved_count": c.get("resolved_count", 0),
+                    "total_count": c.get("total_count", 0),
+                }
+            )
+        return {"projects": result}
+
+    pids = sorted(principal.allowed_project_ids or set())
+    names = get_project_names(pids)
+    counts = get_project_comment_counts(pids)
+    result = []
+    for pid in pids:
+        c = counts.get(pid, {})
+        result.append(
+            {
+                "project_id": pid,
+                "name": names.get(pid) or pid,
+                "open_count": c.get("open_count", 0),
+                "resolved_count": c.get("resolved_count", 0),
+                "total_count": c.get("total_count", 0),
+            }
+        )
+    return {"projects": result}
+
+
+def _etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
+    """Compare If-None-Match header against current_etag (tolerant of proxy W/ weakening)."""
+    if not if_none_match:
+        return False
+    norm_cur = current_etag.strip()
+    if norm_cur.startswith("W/"):
+        norm_cur = norm_cur[2:].strip()
+    for part in if_none_match.split(","):
+        token = part.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == norm_cur:
+            return True
+    return False
+
+
+@app.get("/api/projects/{project_id}/comments")
+async def get_project_comments(
+    project_id: str,
+    request: Request,
+    status: str = Query(default="all", pattern="^(open|resolved|all)$"),
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> Response:
+    pid = await require_project_access(principal, project_id)
+    rev = get_project_revision(pid)
+    etag = f'"p-{pid}-r{rev}-{status}"'
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+
+    items = list_comments(pid, status=status, include_deleted=False)
+    counts = get_project_comment_counts([pid]).get(
+        pid, {"open_count": 0, "resolved_count": 0, "total_count": 0}
+    )
+    return JSONResponse(
+        content={
+            "project_id": pid,
+            "revision": rev,
+            "counts": counts,
+            "comments": items,
+        },
+        headers=headers,
+    )
+
+
+@app.post("/api/projects/{project_id}/comments", status_code=201)
+async def create_project_comment(
+    project_id: str,
+    request: Request,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    crop_bytes: Optional[bytes] = None
+    context_bytes: Optional[bytes] = None
+    ref_bytes_list: list[bytes] = []
+
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        raw_payload = form.get("payload")
+        if not raw_payload or not isinstance(raw_payload, str):
+            raise HTTPException(status_code=400, detail="Missing JSON payload field")
+        try:
+            payload_dict = json.loads(raw_payload)
+            payload = CommentCreatePayload.model_validate(payload_dict)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        crop_file = form.get("crop_image")
+        if crop_file is not None and hasattr(crop_file, "read"):
+            crop_bytes = await crop_file.read()
+
+        context_file = form.get("context_image")
+        if context_file is not None and hasattr(context_file, "read"):
+            context_bytes = await context_file.read()
+
+        for item in form.getlist("ref_images"):
+            if hasattr(item, "read"):
+                data = await item.read()
+                if data:
+                    ref_bytes_list.append(data)
+    else:
+        try:
+            body = await request.json()
+            payload = CommentCreatePayload.model_validate(body)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # Also allow base64 image fields in payload
+    if crop_bytes is None and payload.crop_image_b64:
+        crop_bytes = decode_base64_image(payload.crop_image_b64)
+    if context_bytes is None and payload.context_image_b64:
+        context_bytes = decode_base64_image(payload.context_image_b64)
+    if payload.ref_images_b64:
+        for b64_item in payload.ref_images_b64:
+            if b64_item:
+                ref_bytes_list.append(decode_base64_image(b64_item))
+
+    if len(ref_bytes_list) > MAX_REF_IMAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_REF_IMAGES} reference images are allowed per comment",
+        )
+
+    # Validate target-specific required fields
+    if payload.target_type == "pdf_region":
+        if payload.page is None or payload.bbox is None:
+            raise HTTPException(status_code=422, detail="pdf_region requires page and bbox")
+    elif payload.target_type == "pdf_text":
+        if payload.page is None or not (payload.quote or "").strip():
+            raise HTTPException(status_code=422, detail="pdf_text requires page and quote")
+    elif payload.target_type == "image_file":
+        if not (payload.file_path or "").strip() or payload.bbox is None:
+            raise HTTPException(status_code=422, detail="image_file requires file_path and bbox")
+    elif payload.target_type == "tex_selection":
+        if not (payload.file_path or "").strip() or payload.start_line is None:
+            raise HTTPException(
+                status_code=422,
+                detail="tex_selection requires file_path and start_line",
+            )
+
+    upsert_project(pid, payload.project_name)
+    short_id = allocate_short_id(pid)
+
+    crop_asset: Optional[str] = None
+    context_asset: Optional[str] = None
+    context_width = 0
+    ref_images_meta: list[dict[str, Any]] = []
+
+    if crop_bytes:
+        meta = await asyncio.to_thread(
+            save_image_asset, pid, f"{short_id}_crop", crop_bytes, "crop"
+        )
+        crop_asset = meta["filename"]
+    if context_bytes:
+        meta = await asyncio.to_thread(
+            save_image_asset, pid, f"{short_id}_context", context_bytes, "context"
+        )
+        context_asset = meta["filename"]
+        context_width = int(meta.get("width") or 0)
+    for idx, rb in enumerate(ref_bytes_list, start=1):
+        meta = await asyncio.to_thread(
+            save_image_asset, pid, f"{short_id}_ref_{idx}", rb, "ref"
+        )
+        ref_images_meta.append(meta)
+
+    record = {
+        "short_id": short_id,
+        "project_id": pid,
+        "target_type": payload.target_type,
+        "page": payload.page,
+        "build_fingerprint": payload.build_fingerprint,
+        "file_path": payload.file_path,
+        "start_line": payload.start_line,
+        "end_line": payload.end_line or payload.start_line,
+        "bbox": payload.bbox.model_dump() if payload.bbox else None,
+        "highlight_rects": (
+            [r.model_dump() for r in payload.highlight_rects]
+            if payload.highlight_rects
+            else None
+        ),
+        "quote": payload.quote,
+        "context_before": payload.context_before,
+        "context_after": payload.context_after,
+        "nearby_text": payload.nearby_text,
+        "synctex_file": payload.synctex_file,
+        "synctex_line": payload.synctex_line,
+        "crop_asset": crop_asset,
+        "context_asset": context_asset,
+        "ref_images": ref_images_meta,
+        "comment": payload.comment,
+        "author_id": principal.user_id,
+        "author_name": principal.user_name,
+        "author_email": principal.user_email,
+    }
+    created = insert_comment(record)
+
+    # Non-blocking pypdfium2 260 DPI HD upgrade for pdf_region crops (zero latency added to POST!)
+    hd_scheduled = False
+    if (
+        payload.target_type == "pdf_region"
+        and payload.page is not None
+        and payload.bbox is not None
+        and payload.pdf_url
+        and principal.cookie_header
+        and crop_asset
+    ):
+        hd_scheduled = schedule_hd_crop_upgrade(
+            project_id=pid,
+            short_id=short_id,
+            page_num=payload.page,
+            bbox=payload.bbox.model_dump(),
+            build_fingerprint=payload.build_fingerprint,
+            pdf_url=payload.pdf_url,
+            cookie_header=principal.cookie_header,
+            crop_filename=crop_asset,
+            context_filename=context_asset,
+            existing_context_width=context_width,
+        )
+
+    created["hd_upgrade_scheduled"] = hd_scheduled
+    return {"comment": created}
+
+
+@app.patch("/api/projects/{project_id}/comments/{comment_id}")
+async def patch_project_comment(
+    project_id: str,
+    comment_id: str,
+    payload: CommentUpdatePayload,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    updated = update_comment(
+        pid,
+        comment_id,
+        comment_text=payload.comment,
+        status=payload.status,
+        resolution_note=payload.resolution_note,
+        actor_name=principal.user_name,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return {"comment": updated}
+
+
+@app.delete("/api/projects/{project_id}/comments/{comment_id}")
+async def delete_project_comment(
+    project_id: str,
+    comment_id: str,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    deleted = soft_delete_comment(pid, comment_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return {"deleted": True, "comment": deleted}
+
+
+@app.post("/api/projects/{project_id}/comments/{comment_id}/restore")
+async def restore_project_comment(
+    project_id: str,
+    comment_id: str,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    restored = restore_comment(pid, comment_id)
+    if not restored:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return {"restored": True, "comment": restored}
+
+
+@app.post("/api/projects/{project_id}/comments/{comment_id}/resolve")
+async def resolve_project_comment(
+    project_id: str,
+    comment_id: str,
+    payload: Optional[ResolvePayload] = None,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    note = payload.resolution_note if payload else ""
+    updated = update_comment(
+        pid,
+        comment_id,
+        status="resolved",
+        resolution_note=note if note else None,
+        actor_name=principal.user_name,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return {"comment": updated}
+
+
+@app.post("/api/projects/{project_id}/comments/{comment_id}/reopen")
+async def reopen_project_comment(
+    project_id: str,
+    comment_id: str,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    updated = update_comment(
+        pid,
+        comment_id,
+        status="open",
+        actor_name=principal.user_name,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return {"comment": updated}
+
+
+@app.post("/api/projects/{project_id}/comments/resolve-batch")
+async def resolve_project_comments_batch(
+    project_id: str,
+    payload: BatchResolvePayload,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    if not payload.all and not payload.ids:
+        raise HTTPException(status_code=400, detail="Provide either ids or all=true")
+    resolved = batch_resolve_comments(
+        pid,
+        refs=payload.ids,
+        resolve_all=payload.all,
+        resolution_note=payload.resolution_note,
+        actor_name=principal.user_name,
+    )
+    return {"resolved_count": len(resolved), "comments": resolved}
+
+
+@app.post("/api/projects/{project_id}/prefetch-pdf", status_code=202)
+async def prefetch_project_pdf(
+    project_id: str,
+    payload: PdfPrefetchPayload,
+    principal: AuthPrincipal = Depends(require_cookie_principal),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    safe_url = validate_pdf_url(pid, payload.pdf_url)
+    if not safe_url:
+        raise HTTPException(status_code=400, detail="Invalid pdf_url for this project")
+    asyncio.create_task(
+        fetch_or_get_cached_pdf(
+            pid,
+            payload.build_fingerprint,
+            safe_url,
+            principal.cookie_header or "",
+        )
+    )
+    return {"scheduled": True}
+
+
+@app.get("/api/projects/{project_id}/assets/{filename}")
+async def get_project_asset(
+    project_id: str,
+    filename: str,
+    principal: AuthPrincipal = Depends(authenticate_request),
+):
+    pid = await require_project_access(principal, project_id)
+    await await_hd_for_asset(pid, filename)
+    asset_path = resolve_asset_path(pid, filename)
+    if asset_path is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(
+        path=str(asset_path),
+        media_type=media_type_for_filename(filename),
+        headers={"Cache-Control": "private, no-cache"},
+    )
+
+
+@app.get("/api/projects/{project_id}/export")
+async def export_project_json(
+    project_id: str,
+    status: str = Query(default="open", pattern="^(open|resolved|all)$"),
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> JSONResponse:
+    pid = await require_project_access(principal, project_id)
+    name = get_project_names([pid]).get(pid) or pid
+    comments = list_comments(pid, status=status, include_deleted=False)
+    payload = build_export_payload(pid, name, comments, status_filter=status)
+    return JSONResponse(content=payload)
+
+
+@app.get("/api/projects/{project_id}/export.zip")
+async def export_project_zip(
+    project_id: str,
+    status: str = Query(default="open", pattern="^(open|resolved|all)$"),
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> Response:
+    pid = await require_project_access(principal, project_id)
+    await await_hd_for_project(pid)
+    name = get_project_names([pid]).get(pid) or pid
+    comments = list_comments(pid, status=status, include_deleted=False)
+    zip_bytes = build_export_zip_bytes(pid, name, comments, status_filter=status)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="overleaf-comments-{pid[:8]}-{status}.zip"'
+        },
+    )
+
+
+@app.get("/api/tokens")
+async def get_tokens(
+    principal: AuthPrincipal = Depends(require_cookie_principal),
+) -> dict[str, Any]:
+    tokens = list_user_tokens(principal.user_id)
+    all_pids = sorted({pid for t in tokens for pid in t["allowed_project_ids"]})
+    names = get_project_names(all_pids)
+    for t in tokens:
+        t["allowed_projects"] = [
+            {"project_id": pid, "name": names.get(pid) or pid}
+            for pid in t["allowed_project_ids"]
+        ]
+    return {"tokens": tokens}
+
+
+@app.post("/api/tokens", status_code=201)
+async def post_token(
+    payload: TokenCreatePayload,
+    principal: AuthPrincipal = Depends(require_cookie_principal),
+) -> dict[str, Any]:
+    accessible_projects = await fetch_overleaf_user_projects(
+        principal.cookie_header or ""
+    )
+    accessible_map = {p["project_id"]: p["name"] for p in accessible_projects}
+
+    if payload.current_project_id:
+        cur_pid = ensure_valid_project_id(payload.current_project_id)
+        if cur_pid not in accessible_map:
+            # Verify via project entities in case of shared/collaborator project
+            await require_project_access(principal, cur_pid)
+            accessible_map[cur_pid] = payload.current_project_name or cur_pid
+            upsert_project(cur_pid, payload.current_project_name)
+        elif payload.current_project_name:
+            upsert_project(cur_pid, payload.current_project_name)
+
+    if payload.project_ids is not None:
+        requested = [ensure_valid_project_id(p) for p in payload.project_ids]
+        unauthorized = [p for p in requested if p not in accessible_map]
+        if unauthorized:
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot grant token access to unauthorized projects",
+            )
+        allowed_pids = requested
+        scope = "selected"
+    else:
+        allowed_pids = sorted(accessible_map.keys())
+        scope = "all_accessible"
+
+    if not allowed_pids:
+        raise HTTPException(
+            status_code=400,
+            detail="No accessible projects found to authorize this token",
+        )
+
+    created = create_api_token(
+        principal=principal,
+        name=payload.name,
+        allowed_project_ids=allowed_pids,
+        scope=scope,
+    )
+    created["allowed_projects"] = [
+        {"project_id": pid, "name": accessible_map.get(pid) or pid}
+        for pid in created["allowed_project_ids"]
+    ]
+    return {"token": created}
+
+
+@app.delete("/api/tokens/{token_id}")
+async def delete_token(
+    token_id: str,
+    principal: AuthPrincipal = Depends(require_cookie_principal),
+) -> dict[str, Any]:
+    revoked = revoke_user_token(principal.user_id, token_id)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Token not found")
+    return {"revoked": True, "id": token_id}

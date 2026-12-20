@@ -1,0 +1,1 @@
+"""Overleaf Annotator Sidecar package."""

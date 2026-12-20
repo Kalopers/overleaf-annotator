@@ -1,0 +1,3812 @@
+(() => {
+  'use strict';
+
+  if (window.__overleafAnnotatorLoaded) return;
+  window.__overleafAnnotatorLoaded = true;
+
+  const API_BASE = '/_annotator/api';
+  const BOX_MODE_STORAGE_KEY = 'ola:boxMode:v1';
+  const COMPOSER_PIN_STORAGE_KEY = 'ola:composerPin:v1';
+  const REF_MAX_SIDE = 1600;
+  const SMART_DRAG_THRESHOLD_PX = 8;
+  const PIN_DRAG_PASSTHROUGH_PX = 6;
+  const TAG_COLLISION_DIST_PX = 24;
+
+  // ---------------------------------------------------------------------------
+  // Project Detection & Network Observer (Build Fingerprint + SyncTeX Metadata)
+  // ---------------------------------------------------------------------------
+  function detectProjectId() {
+    const meta = document.querySelector('meta[name="ol-project_id"]');
+    if (meta && meta.content && /^[0-9a-f]{24}$/i.test(meta.content.trim())) {
+      return meta.content.trim().toLowerCase();
+    }
+    const m = window.location.pathname.match(/\/project\/([0-9a-f]{24})/i);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  function detectProjectName() {
+    const meta = document.querySelector('meta[name="ol-projectName"]');
+    if (meta && meta.content && meta.content.trim()) {
+      return meta.content.trim();
+    }
+    return (document.title || '').replace(/\s*[-–—]\s*Overleaf.*$/i, '').trim() || 'Overleaf Project';
+  }
+
+  function loadPersistedBoxMode() {
+    try {
+      return window.localStorage.getItem(BOX_MODE_STORAGE_KEY) === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function savePersistedBoxMode(enabled) {
+    try {
+      window.localStorage.setItem(BOX_MODE_STORAGE_KEY, enabled ? '1' : '0');
+    } catch (_) {}
+  }
+
+  function loadComposerPinState() {
+    try {
+      const raw = window.sessionStorage.getItem(COMPOSER_PIN_STORAGE_KEY);
+      if (!raw) return { pinned: false, left: null, top: null };
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        parsed.pinned === true &&
+        typeof parsed.left === 'number' &&
+        Number.isFinite(parsed.left) &&
+        typeof parsed.top === 'number' &&
+        Number.isFinite(parsed.top)
+      ) {
+        return { pinned: true, left: parsed.left, top: parsed.top };
+      }
+    } catch (_) {}
+    return { pinned: false, left: null, top: null };
+  }
+
+  function saveComposerPinState(pinState) {
+    try {
+      if (pinState && pinState.pinned && typeof pinState.left === 'number' && typeof pinState.top === 'number') {
+        window.sessionStorage.setItem(
+          COMPOSER_PIN_STORAGE_KEY,
+          JSON.stringify({
+            pinned: true,
+            left: Math.round(pinState.left),
+            top: Math.round(pinState.top),
+          })
+        );
+      } else {
+        window.sessionStorage.removeItem(COMPOSER_PIN_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }
+
+  const projectId = detectProjectId();
+  if (!projectId) return;
+
+  const state = {
+    projectId,
+    projectName: detectProjectName(),
+    comments: [],
+    counts: { open_count: 0, resolved_count: 0, total_count: 0 },
+    entities: [],
+    boxMode: loadPersistedBoxMode(),
+    drawerOpen: false,
+    tokenPanelOpen: false,
+    filterStatus: 'open', // 'open' | 'resolved'
+    filterScope: 'all', // 'all' | 'current'
+    currentBuildFingerprint: null,
+    compileMeta: {
+      buildId: null,
+      editorId: null,
+      clsiServerId: null,
+      pdfUrl: null,
+    },
+    prefetchedBuilds: new Set(),
+    activeImageEl: null,
+    activeImagePath: null,
+    draft: null, // { kind: 'pdf'|'image', pageEl?, page?, filePath?, imageEl?, bbox, boxEl, containerEl }
+    composer: null,
+    composerPin: loadComposerPinState(),
+    tokens: [],
+    lastCreatedToken: null,
+    flashingCommentId: null,
+    spotlightCommentId: null,
+    isDrawingBox: false,
+    isDraggingComposer: false,
+    isInlineEditing: false,
+    commentsEtag: null,
+    commentsRevision: 0,
+    syncInFlight: false,
+    dblClickTimestamp: 0,
+    pdfSelectionTimer: null,
+    pendingUploads: new Set(),
+  };
+
+  function schedulePdfPrefetch() {
+    const { buildId, pdfUrl } = state.compileMeta;
+    if (!pdfUrl) return;
+    const key = buildId || pdfUrl;
+    if (state.prefetchedBuilds.has(key)) return;
+    state.prefetchedBuilds.add(key);
+
+    // Fire-and-forget cache warm-up so pypdfium2 260 DPI HD crop upgrade runs in ~20ms
+    fetch(`${API_BASE}/projects/${projectId}/prefetch-pdf`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ pdf_url: pdfUrl, build_fingerprint: buildId || null }),
+    }).catch(() => {});
+  }
+
+  function updateCompileMeta(partial) {
+    let buildChanged = false;
+    let pdfReady = false;
+    for (const k of ['buildId', 'editorId', 'clsiServerId', 'pdfUrl']) {
+      if (partial[k] && state.compileMeta[k] !== partial[k]) {
+        state.compileMeta[k] = partial[k];
+        if (k === 'pdfUrl' || k === 'buildId') pdfReady = true;
+      }
+    }
+    if (partial.buildId && state.currentBuildFingerprint !== partial.buildId) {
+      state.currentBuildFingerprint = partial.buildId;
+      buildChanged = true;
+    }
+    if (pdfReady) {
+      schedulePdfPrefetch();
+    }
+    if (buildChanged) {
+      renderAllPdfPageLayers();
+      if (state.drawerOpen && !state.tokenPanelOpen) renderDrawerBody();
+    }
+  }
+
+  function parseBuildFromUrl(urlStr) {
+    if (!urlStr || typeof urlStr !== 'string') return;
+    try {
+      const u = new URL(urlStr, window.location.origin);
+      const m = u.pathname.match(/\/build\/([^/]+)\/output\/output\.pdf/i);
+      if (!m) return;
+      const seg = m[1];
+      const clsi = u.searchParams.get('clsiserverid');
+      const qEditorId = u.searchParams.get('editorId');
+      const partial = { pdfUrl: u.pathname + u.search };
+      if (clsi) partial.clsiServerId = clsi;
+      if (qEditorId) partial.editorId = qEditorId;
+      const uuidMatch = seg.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(.+)$/i);
+      if (uuidMatch) {
+        partial.editorId = uuidMatch[1];
+        partial.buildId = uuidMatch[2];
+      } else {
+        partial.buildId = seg;
+      }
+      updateCompileMeta(partial);
+    } catch (_) {
+      // ignore invalid URL
+    }
+  }
+
+  // Non-intrusive fetch observer to capture compile buildId, editorId, clsiServerId
+  if (typeof window.fetch === 'function') {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function wrappedFetch(input, init) {
+      const urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+      if (urlStr.includes(`/project/${projectId}/compile`) && init && typeof init.body === 'string') {
+        try {
+          const reqBody = JSON.parse(init.body);
+          if (reqBody && reqBody.editorId) {
+            updateCompileMeta({ editorId: String(reqBody.editorId) });
+          }
+        } catch (_) {}
+      }
+      if (urlStr.includes('output.pdf')) {
+        parseBuildFromUrl(urlStr);
+      }
+      const p = origFetch(input, init);
+      if (urlStr.includes(`/project/${projectId}/compile`)) {
+        p.then((res) => {
+          if (!res || !res.ok) return;
+          return res.clone().json().then((data) => {
+            if (!data || typeof data !== 'object') return;
+            const partial = {};
+            if (data.clsiServerId) partial.clsiServerId = String(data.clsiServerId);
+            if (Array.isArray(data.outputFiles)) {
+              const pdfOut = data.outputFiles.find(
+                (f) => f && (f.path === 'output.pdf' || f.type === 'pdf')
+              );
+              if (pdfOut) {
+                if (pdfOut.build) partial.buildId = String(pdfOut.build);
+                if (pdfOut.url) {
+                  partial.pdfUrl = String(pdfOut.url);
+                  parseBuildFromUrl(pdfOut.url);
+                }
+              }
+            }
+            updateCompileMeta(partial);
+          }).catch(() => {});
+        }).catch(() => {});
+      }
+      return p;
+    };
+  }
+
+  function scanExistingBuildFingerprint() {
+    // 1) Download PDF button link (authoritative current build)
+    const dlLink = document.querySelector('a.pdf-toolbar-btn[href*="output.pdf"], a[download][href*="output.pdf"]');
+    if (dlLink && dlLink.getAttribute('href')) {
+      parseBuildFromUrl(dlLink.getAttribute('href'));
+      return;
+    }
+    // 2) Performance resource entries fallback (only if download link not yet mounted)
+    if (!state.currentBuildFingerprint && performance && typeof performance.getEntriesByType === 'function') {
+      const entries = performance.getEntriesByType('resource');
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const name = entries[i] && entries[i].name;
+        if (name && name.includes('output.pdf')) {
+          parseBuildFromUrl(name);
+          break;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Small DOM / SVG Helpers (CSP-safe: zero inline handlers)
+  // ---------------------------------------------------------------------------
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === undefined || v === null || v === false) continue;
+        if (k === 'className') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+        else if (k === 'dataset' && typeof v === 'object') Object.assign(node.dataset, v);
+        else if (k.startsWith('on') && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (const child of children) {
+      if (child === undefined || child === null || child === false) continue;
+      if (typeof child === 'string' || typeof child === 'number') {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function svgIcon(paths, viewBox = '0 0 24 24') {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', viewBox);
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of paths) {
+      const p = document.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  const ICONS = {
+    box: () => svgIcon(['M4 8V6a2 2 0 0 1 2-2h2', 'M16 4h2a2 2 0 0 1 2 2v2', 'M20 16v2a2 2 0 0 1-2 2h-2', 'M8 20H6a2 2 0 0 1-2-2v-2', 'M9 9h6v6H9z']),
+    comment: () => svgIcon(['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z']),
+    plus: () => svgIcon(['M12 5v14', 'M5 12h14']),
+    close: () => svgIcon(['M18 6L6 18', 'M6 6l12 12']),
+    check: () => svgIcon(['M20 6L9 17l-5-5']),
+    reopen: () => svgIcon(['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5']),
+    edit: () => svgIcon(['M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7', 'M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z']),
+    trash: () => svgIcon(['M3 6h18', 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6', 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2']),
+    refresh: () => svgIcon(['M23 4v6h-6', 'M1 20v-6h6', 'M3.51 9a9 9 0 0 1 14.85-3.36L23 10', 'M1 14l4.64 4.36A9 9 0 0 0 20.49 15']),
+    image: () => svgIcon(['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z', 'M21 15l-5-5L5 21']),
+    key: () => svgIcon(['M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4']),
+    copy: () => svgIcon(['M9 9h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2z', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1']),
+    download: () => svgIcon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3']),
+    pin: () => svgIcon(['M12 17v5', 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z']),
+  };
+
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function formatRelTime(isoStr) {
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+    if (diffSec < 60) return '刚刚';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function isEditableTarget(target) {
+    if (!target || !(target instanceof Element)) return false;
+    return Boolean(
+      target.closest('input, textarea, select, [contenteditable="true"], .cm-editor, .cm-content')
+    );
+  }
+
+  function scheduleIdle(fn, fallbackMs = 60) {
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(fn, { timeout: 250 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const id = window.setTimeout(fn, fallbackMs);
+    return () => window.clearTimeout(id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Local State Sync Helpers (Optimistic UI — Zero Unnecessary Full Refetches)
+  // ---------------------------------------------------------------------------
+  function recomputeCounts() {
+    let open = 0;
+    let resolved = 0;
+    for (const c of state.comments) {
+      if (c.status === 'resolved') resolved += 1;
+      else open += 1;
+    }
+    state.counts = {
+      open_count: open,
+      resolved_count: resolved,
+      total_count: state.comments.length,
+    };
+  }
+
+  function syncLocalViews() {
+    recomputeCounts();
+    updateLauncherBadge();
+    renderAllPdfPageLayers();
+    renderImageOverlayBoxes();
+    if (state.drawerOpen && !state.tokenPanelOpen) {
+      renderDrawerFilters();
+      renderDrawerBody();
+    }
+  }
+
+  function upsertLocalComment(comment, replaceId = null) {
+    if (!comment) return;
+    if (!comment._optimistic) state.commentsEtag = null;
+    if (replaceId) {
+      const idx = state.comments.findIndex((c) => c.id === replaceId);
+      if (idx >= 0) {
+        state.comments[idx] = comment;
+        syncLocalViews();
+        return;
+      }
+    }
+    const idx = state.comments.findIndex((c) => c.id === comment.id);
+    if (idx >= 0) state.comments[idx] = comment;
+    else state.comments.push(comment);
+    syncLocalViews();
+  }
+
+  function removeLocalComment(commentId) {
+    const idx = state.comments.findIndex((c) => c.id === commentId);
+    if (idx >= 0) {
+      if (!state.comments[idx]._optimistic) state.commentsEtag = null;
+      state.comments.splice(idx, 1);
+      syncLocalViews();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // API Client
+  // ---------------------------------------------------------------------------
+  async function apiJson(path, options = {}) {
+    const res = await fetch(`${API_BASE}${path}`, {
+      credentials: 'same-origin',
+      ...options,
+      headers: {
+        Accept: 'application/json',
+        ...(options.headers || {}),
+      },
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return res.json();
+  }
+
+  async function refreshComments(options = {}) {
+    const silent = Boolean(options && options.silent);
+    if (silent) {
+      if (
+        state.syncInFlight ||
+        document.visibilityState !== 'visible' ||
+        state.isDrawingBox ||
+        state.isDraggingComposer ||
+        state.isInlineEditing ||
+        state.pendingUploads.size > 0
+      ) {
+        return 'skipped';
+      }
+    }
+
+    state.syncInFlight = true;
+    try {
+      const headers = { Accept: 'application/json' };
+      if (silent && state.commentsEtag) {
+        headers['If-None-Match'] = state.commentsEtag;
+      }
+      const res = await fetch(`${API_BASE}/projects/${projectId}/comments?status=all`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+      });
+
+      if (res.status === 304) {
+        return 'not_modified';
+      }
+      if (!res.ok) {
+        if (res.status !== 401 && !silent) {
+          console.warn('[overleaf-annotator] refreshComments HTTP', res.status);
+        }
+        return 'error';
+      }
+
+      const nextEtag = res.headers.get('etag');
+      const data = await res.json();
+
+      // Never disrupt an in-progress edit/drag/upload that started while fetch was in flight
+      if (
+        silent &&
+        (state.isDrawingBox ||
+          state.isDraggingComposer ||
+          state.isInlineEditing ||
+          state.pendingUploads.size > 0)
+      ) {
+        return 'deferred';
+      }
+
+      if (nextEtag) state.commentsEtag = nextEtag;
+      if (typeof data.revision === 'number') state.commentsRevision = data.revision;
+      state.comments = data.comments || [];
+      syncLocalViews();
+      return 'updated';
+    } catch (err) {
+      if (!silent) {
+        console.warn('[overleaf-annotator] refreshComments error:', err);
+      }
+      return 'error';
+    } finally {
+      state.syncInFlight = false;
+    }
+  }
+
+  async function refreshEntities() {
+    try {
+      const res = await fetch(`/project/${projectId}/entities`, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && Array.isArray(data.entities)) {
+        state.entities = data.entities.map((e) => ({
+          path: String(e.path || '').replace(/^\/+/, ''),
+          type: e.type,
+        }));
+      }
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // File Tree Path Resolution
+  // ---------------------------------------------------------------------------
+  function getSelectedTreePath() {
+    const selectedLi = document.querySelector('.file-tree li[role="treeitem"][aria-selected="true"]');
+    if (!selectedLi) return null;
+
+    const parts = [];
+    let cur = selectedLi;
+    while (cur) {
+      if (cur.matches && cur.matches('li[role="treeitem"]')) {
+        const label =
+          cur.getAttribute('aria-label') ||
+          cur.querySelector(':scope > .entity .item-name span')?.textContent?.trim();
+        if (label) parts.unshift(label.trim());
+      }
+      const parentUl = cur.parentElement && cur.parentElement.closest('ul.file-tree-folder-list, ul[role="group"]');
+      if (!parentUl) break;
+      let prev = parentUl.previousElementSibling;
+      while (prev && !(prev.matches && prev.matches('li[role="treeitem"]'))) {
+        prev = prev.previousElementSibling;
+      }
+      if (prev) {
+        cur = prev;
+        continue;
+      }
+      const parentLi = parentUl.parentElement && parentUl.parentElement.closest('li[role="treeitem"]');
+      if (parentLi && parentLi !== cur) {
+        cur = parentLi;
+        continue;
+      }
+      break;
+    }
+
+    const joined = parts.join('/').replace(/^\/+/, '');
+    return joined || null;
+  }
+
+  function resolveFilePath(fallbackName, expectedType) {
+    const treePath = getSelectedTreePath();
+    if (treePath && state.entities.length > 0) {
+      const exactTree = state.entities.find((e) => e.path === treePath);
+      if (exactTree) return exactTree.path;
+    }
+    if (treePath && (!fallbackName || treePath === fallbackName || treePath.endsWith(`/${fallbackName}`))) {
+      if (!treePath.includes('/') && state.entities.length > 0) {
+        const subMatches = state.entities.filter(
+          (e) => (!expectedType || e.type === expectedType) && (e.path === treePath || e.path.endsWith(`/${treePath}`))
+        );
+        if (subMatches.length === 1) return subMatches[0].path;
+      }
+      return treePath;
+    }
+    if (fallbackName && state.entities.length > 0) {
+      const clean = fallbackName.replace(/^\/+/, '');
+      const exact = state.entities.find((e) => e.path === clean);
+      if (exact) return exact.path;
+      const byBase = state.entities.filter(
+        (e) => (!expectedType || e.type === expectedType) && (e.path === clean || e.path.endsWith(`/${clean}`))
+      );
+      if (byBase.length === 1) return byBase[0].path;
+      if (byBase.length > 1 && treePath) {
+        const matchTree = byBase.find((e) => e.path.endsWith(treePath));
+        if (matchTree) return matchTree.path;
+      }
+      if (byBase.length > 0) return byBase[0].path;
+    }
+    return treePath || fallbackName || 'main.tex';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fast Canvas Capture (Instant ObjectURL Crop + Deferred JPEG Context + Ref Resize)
+  // ---------------------------------------------------------------------------
+  function canvasToBlob(canvas, mime = 'image/png', quality) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error(`Failed to encode ${mime}`));
+        },
+        mime,
+        quality
+      );
+    });
+  }
+
+  async function captureCropBlobOnly(sourceEl, bbox) {
+    const isCanvas = sourceEl instanceof HTMLCanvasElement;
+    const natW = isCanvas ? sourceEl.width : sourceEl.naturalWidth;
+    const natH = isCanvas ? sourceEl.height : sourceEl.naturalHeight;
+    if (!natW || !natH) {
+      throw new Error('Source image/canvas is not rendered yet');
+    }
+
+    const sx = clamp(Math.round(bbox.x * natW), 0, natW - 1);
+    const sy = clamp(Math.round(bbox.y * natH), 0, natH - 1);
+    const sw = clamp(Math.round(bbox.w * natW), 1, natW - sx);
+    const sh = clamp(Math.round(bbox.h * natH), 1, natH - sy);
+
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = sw;
+    cropCanvas.height = sh;
+    const cropCtx = cropCanvas.getContext('2d');
+    cropCtx.fillStyle = '#ffffff';
+    cropCtx.fillRect(0, 0, sw, sh);
+    cropCtx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, sw, sh);
+    return canvasToBlob(cropCanvas, 'image/png');
+  }
+
+  async function captureContextBlobOnly(sourceEl, bbox) {
+    const isCanvas = sourceEl instanceof HTMLCanvasElement;
+    const natW = isCanvas ? sourceEl.width : sourceEl.naturalWidth;
+    const natH = isCanvas ? sourceEl.height : sourceEl.naturalHeight;
+    if (!natW || !natH) return null;
+
+    const maxCtxWidth = 1400;
+    const scale = natW > maxCtxWidth ? maxCtxWidth / natW : 1;
+    const ctxW = Math.max(1, Math.round(natW * scale));
+    const ctxH = Math.max(1, Math.round(natH * scale));
+    const ctxCanvas = document.createElement('canvas');
+    ctxCanvas.width = ctxW;
+    ctxCanvas.height = ctxH;
+    const ctx2d = ctxCanvas.getContext('2d');
+    ctx2d.fillStyle = '#ffffff';
+    ctx2d.fillRect(0, 0, ctxW, ctxH);
+    ctx2d.drawImage(sourceEl, 0, 0, ctxW, ctxH);
+
+    const rx = bbox.x * ctxW;
+    const ry = bbox.y * ctxH;
+    const rw = bbox.w * ctxW;
+    const rh = bbox.h * ctxH;
+    const lw = Math.max(3, Math.round(ctxW * 0.004));
+
+    ctx2d.fillStyle = 'rgba(239, 68, 68, 0.10)';
+    ctx2d.fillRect(rx, ry, rw, rh);
+    ctx2d.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx2d.lineWidth = lw + 2;
+    ctx2d.strokeRect(rx, ry, rw, rh);
+    ctx2d.strokeStyle = '#ef4444';
+    ctx2d.lineWidth = lw;
+    ctx2d.strokeRect(rx, ry, rw, rh);
+
+    // JPEG q=0.88 is ~10x faster and ~10x smaller than PNG for full-page context
+    return canvasToBlob(ctxCanvas, 'image/jpeg', 0.88);
+  }
+
+  async function compressRefImage(blob) {
+    // Resize pasted/uploaded large reference photos to longest side <= 1600px and encode JPEG q=0.88
+    try {
+      let bitmap = null;
+      let width = 0;
+      let height = 0;
+
+      if (typeof createImageBitmap === 'function') {
+        bitmap = await createImageBitmap(blob);
+        width = bitmap.width;
+        height = bitmap.height;
+      } else {
+        const tmpUrl = URL.createObjectURL(blob);
+        try {
+          bitmap = await new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = tmpUrl;
+          });
+          width = bitmap.naturalWidth;
+          height = bitmap.naturalHeight;
+        } finally {
+          URL.revokeObjectURL(tmpUrl);
+        }
+      }
+
+      const maxSide = Math.max(width, height);
+      // Fast-path: already small JPEG/WebP within 1600px
+      if (
+        maxSide <= REF_MAX_SIDE &&
+        blob.size <= 300 * 1024 &&
+        (blob.type === 'image/jpeg' || blob.type === 'image/webp')
+      ) {
+        if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+        return { blob, ext: blob.type === 'image/webp' ? 'webp' : 'jpg' };
+      }
+
+      const scale = maxSide > REF_MAX_SIDE ? REF_MAX_SIDE / maxSide : 1;
+      const outW = Math.max(1, Math.round(width * scale));
+      const outH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(bitmap, 0, 0, outW, outH);
+      if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+
+      const compressed = await canvasToBlob(canvas, 'image/jpeg', 0.88);
+      return { blob: compressed, ext: 'jpg' };
+    } catch (_) {
+      return { blob, ext: 'png' };
+    }
+  }
+
+  function extractNearbyPdfText(pageEl, bbox) {
+    const textLayer = pageEl && pageEl.querySelector('.textLayer');
+    if (!textLayer) return '';
+    const pageRect = pageEl.getBoundingClientRect();
+    if (!pageRect.width || !pageRect.height) return '';
+
+    const pad = 0.04;
+    const x1 = pageRect.left + (bbox.x - pad) * pageRect.width;
+    const y1 = pageRect.top + (bbox.y - pad) * pageRect.height;
+    const x2 = pageRect.left + (bbox.x + bbox.w + pad) * pageRect.width;
+    const y2 = pageRect.top + (bbox.y + bbox.h + pad) * pageRect.height;
+
+    const spans = textLayer.querySelectorAll('span');
+    const collected = [];
+    for (const sp of spans) {
+      const txt = (sp.textContent || '').trim();
+      if (!txt) continue;
+      const r = sp.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      if (r.right >= x1 && r.left <= x2 && r.bottom >= y1 && r.top <= y2) {
+        collected.push(txt);
+      }
+      if (collected.length >= 60) break;
+    }
+    return collected.join(' ').slice(0, 600);
+  }
+
+  // ---------------------------------------------------------------------------
+  // SyncTeX PDF -> Source Lookup (graceful fallback when unavailable)
+  // ---------------------------------------------------------------------------
+  async function lookupSyncTeX(pageEl, pageNumber, bbox) {
+    scanExistingBuildFingerprint();
+    const { buildId, editorId, clsiServerId } = state.compileMeta;
+    if (!buildId || !editorId || !pageEl || !bbox) return null;
+
+    const pageRect = pageEl.getBoundingClientRect();
+    if (!pageRect.width || !pageRect.height) return null;
+
+    const cs = getComputedStyle(pageEl);
+    const totalScale = parseFloat(cs.getPropertyValue('--total-scale-factor')) || 0;
+    const baseScale = parseFloat(cs.getPropertyValue('--scale-factor')) || 0;
+    const scaleFactor = totalScale || baseScale || 1.333333;
+
+    let pageWidthPt = pageRect.width / scaleFactor;
+    let pageHeightPt = pageRect.height / scaleFactor;
+    if (pageWidthPt > 720) {
+      pageWidthPt *= 72 / 96;
+      pageHeightPt *= 72 / 96;
+    }
+
+    const h = ((bbox.x + bbox.w * 0.5) * pageWidthPt).toFixed(2);
+    const v = ((bbox.y + bbox.h * 0.5) * pageHeightPt).toFixed(2);
+
+    const params = new URLSearchParams({
+      page: String(pageNumber),
+      h,
+      v,
+      editorId,
+      buildId,
+    });
+    if (clsiServerId) params.set('clsiserverid', clsiServerId);
+
+    try {
+      const res = await fetch(`/project/${projectId}/sync/pdf?${params.toString()}`, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data && Array.isArray(data.code) && data.code.length > 0) {
+        const hit = data.code[0];
+        if (hit && hit.file) {
+          return {
+            file: String(hit.file).replace(/^\.\//, ''),
+            line: hit.line ? Number(hit.line) : null,
+          };
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Root Portal & Toasts
+  // ---------------------------------------------------------------------------
+  const rootEl = el('div', { id: 'ola-root' });
+  document.body.appendChild(rootEl);
+
+  const toastWrap = el('div', { className: 'ola-toast-wrap' });
+  rootEl.appendChild(toastWrap);
+
+  function showToast(message, options = {}) {
+    const duration = options.duration || 3200;
+    const toast = el('div', { className: 'ola-toast' }, el('span', { text: message }));
+    let timerId = null;
+
+    const dismiss = () => {
+      if (timerId) clearTimeout(timerId);
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    };
+
+    if (options.undoAction) {
+      const undoBtn = el('button', {
+        type: 'button',
+        className: 'ola-toast-undo',
+        text: 'Undo 撤销',
+        onClick: async () => {
+          dismiss();
+          await options.undoAction();
+        },
+      });
+      toast.appendChild(undoBtn);
+    }
+
+    toastWrap.appendChild(toast);
+    timerId = setTimeout(dismiss, duration);
+    return dismiss;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Floating "+ Comment" Pill (for PDF text & TeX source selection)
+  // ---------------------------------------------------------------------------
+  let floatPillEl = null;
+
+  function hideFloatPill() {
+    if (floatPillEl && floatPillEl.parentNode) {
+      floatPillEl.parentNode.removeChild(floatPillEl);
+    }
+    floatPillEl = null;
+  }
+
+  function showFloatPill(rect, onClick) {
+    hideFloatPill();
+    const top = clamp(rect.top - 36, 8, window.innerHeight - 44);
+    const left = clamp(rect.right - 20, 12, window.innerWidth - 130);
+    floatPillEl = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-float-pill',
+        dataset: { testid: 'ola-float-comment-btn' },
+        style: { top: `${top}px`, left: `${left}px` },
+        onMouseDown: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        },
+        onClick: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          hideFloatPill();
+          onClick();
+        },
+      },
+      ICONS.plus(),
+      el('span', { text: 'Comment' })
+    );
+    rootEl.appendChild(floatPillEl);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draft Selection Box (with micro-adjust move + 4-corner resize)
+  // ---------------------------------------------------------------------------
+  function clearDraft() {
+    if (state.draft && state.draft.boxEl && state.draft.boxEl.parentNode) {
+      state.draft.boxEl.parentNode.removeChild(state.draft.boxEl);
+    }
+    state.draft = null;
+  }
+
+  function applyBoxStyles(boxEl, bbox) {
+    boxEl.style.left = `${bbox.x * 100}%`;
+    boxEl.style.top = `${bbox.y * 100}%`;
+    boxEl.style.width = `${bbox.w * 100}%`;
+    boxEl.style.height = `${bbox.h * 100}%`;
+  }
+
+  function attachDraftHandles(draftObj, onAdjusted) {
+    const { boxEl, containerEl } = draftObj;
+    const dirs = ['nw', 'ne', 'sw', 'se'];
+    for (const dir of dirs) {
+      const h = el('div', { className: 'ola-draft-handle', dataset: { dir } });
+      h.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = containerEl.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const orig = { ...draftObj.bbox };
+
+        const onMove = (ev) => {
+          const dx = (ev.clientX - startX) / rect.width;
+          const dy = (ev.clientY - startY) / rect.height;
+          let x1 = orig.x;
+          let y1 = orig.y;
+          let x2 = orig.x + orig.w;
+          let y2 = orig.y + orig.h;
+          if (dir.includes('w')) x1 = clamp(orig.x + dx, 0, x2 - 0.015);
+          if (dir.includes('e')) x2 = clamp(orig.x + orig.w + dx, x1 + 0.015, 1);
+          if (dir.includes('n')) y1 = clamp(orig.y + dy, 0, y2 - 0.015);
+          if (dir.includes('s')) y2 = clamp(orig.y + orig.h + dy, y1 + 0.015, 1);
+          draftObj.bbox = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+          applyBoxStyles(boxEl, draftObj.bbox);
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          if (onAdjusted) onAdjusted(draftObj);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+      boxEl.appendChild(h);
+    }
+
+    boxEl.addEventListener('mousedown', (e) => {
+      if (e.target !== boxEl) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = containerEl.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const orig = { ...draftObj.bbox };
+
+      const onMove = (ev) => {
+        const dx = (ev.clientX - startX) / rect.width;
+        const dy = (ev.clientY - startY) / rect.height;
+        draftObj.bbox = {
+          x: clamp(orig.x + dx, 0, 1 - orig.w),
+          y: clamp(orig.y + dy, 0, 1 - orig.h),
+          w: orig.w,
+          h: orig.h,
+        };
+        applyBoxStyles(boxEl, draftObj.bbox);
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (onAdjusted) onAdjusted(draftObj);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Comment Composer Popover (Instant ObjectURL, Deferred Context, Ref Resize, Optimistic UI)
+  // ---------------------------------------------------------------------------
+  function closeComposer(preserveUrls = false) {
+    if (state.composer) {
+      if (state.composer.cancelIdleContext) state.composer.cancelIdleContext();
+      if (state.composer.el && state.composer.el.parentNode) {
+        state.composer.el.parentNode.removeChild(state.composer.el);
+      }
+      if (!preserveUrls && state.composer.objectUrls) {
+        for (const u of state.composer.objectUrls) URL.revokeObjectURL(u);
+      }
+    }
+    state.composer = null;
+    clearDraft();
+  }
+
+  const COMPOSER_SAFE_MARGIN = 12;
+
+  function clampComposerPosition(popoverEl, rawLeft, rawTop) {
+    const pw = popoverEl.offsetWidth || 344;
+    const ph = popoverEl.offsetHeight || 280;
+    const maxLeft = Math.max(COMPOSER_SAFE_MARGIN, window.innerWidth - pw - COMPOSER_SAFE_MARGIN);
+    const maxTop = Math.max(COMPOSER_SAFE_MARGIN, window.innerHeight - ph - COMPOSER_SAFE_MARGIN);
+    return {
+      left: clamp(Math.round(rawLeft), COMPOSER_SAFE_MARGIN, maxLeft),
+      top: clamp(Math.round(rawTop), COMPOSER_SAFE_MARGIN, maxTop),
+    };
+  }
+
+  function applyComposerPosition(popoverEl, rawLeft, rawTop) {
+    const pos = clampComposerPosition(popoverEl, rawLeft, rawTop);
+    popoverEl.style.left = `${pos.left}px`;
+    popoverEl.style.top = `${pos.top}px`;
+    return pos;
+  }
+
+  function clampActiveComposerToViewport() {
+    if (!state.composer || !state.composer.el || !state.composer.el.isConnected) return;
+    const popoverEl = state.composer.el;
+    const curLeft = parseFloat(popoverEl.style.left);
+    const curTop = parseFloat(popoverEl.style.top);
+    const baseLeft = Number.isFinite(curLeft) ? curLeft : popoverEl.getBoundingClientRect().left;
+    const baseTop = Number.isFinite(curTop) ? curTop : popoverEl.getBoundingClientRect().top;
+    // If pinned, try to keep as close to stored pin coordinates as the new viewport allows
+    const targetLeft =
+      state.composerPin.pinned && typeof state.composerPin.left === 'number'
+        ? state.composerPin.left
+        : baseLeft;
+    const targetTop =
+      state.composerPin.pinned && typeof state.composerPin.top === 'number'
+        ? state.composerPin.top
+        : baseTop;
+    applyComposerPosition(popoverEl, targetLeft, targetTop);
+  }
+
+  function positionPopover(popoverEl, anchorRect) {
+    if (
+      state.composerPin.pinned &&
+      typeof state.composerPin.left === 'number' &&
+      typeof state.composerPin.top === 'number'
+    ) {
+      applyComposerPosition(popoverEl, state.composerPin.left, state.composerPin.top);
+      return;
+    }
+
+    const pw = popoverEl.offsetWidth || 344;
+    const ph = popoverEl.offsetHeight || 280;
+    let left = anchorRect.right + COMPOSER_SAFE_MARGIN;
+    if (left + pw > window.innerWidth - COMPOSER_SAFE_MARGIN) {
+      left = anchorRect.left - pw - COMPOSER_SAFE_MARGIN;
+    }
+    if (left < COMPOSER_SAFE_MARGIN) {
+      left = anchorRect.left;
+    }
+    let top = anchorRect.top;
+    if (top + ph > window.innerHeight - COMPOSER_SAFE_MARGIN) {
+      top = window.innerHeight - ph - COMPOSER_SAFE_MARGIN;
+    }
+    applyComposerPosition(popoverEl, left, top);
+  }
+
+  function formatComposerTitle(spec) {
+    if (!spec) return '批注弹窗已固定';
+    switch (spec.targetType) {
+      case 'pdf_region':
+        return `PDF 框选 · 第 ${spec.page} 页`;
+      case 'pdf_text':
+        return `PDF 划词 · 第 ${spec.page} 页`;
+      case 'image_file':
+        return `图片框选 · ${spec.filePath}`;
+      case 'tex_selection':
+        return `源码 · ${spec.filePath} L${spec.startLine}${spec.endLine && spec.endLine !== spec.startLine ? `-L${spec.endLine}` : ''}`;
+      default:
+        return '新增批注';
+    }
+  }
+
+  function openComposer(spec) {
+    // Seamless in-place update when Composer is already open & pinned (zero DOM teardown/flicker!)
+    if (
+      state.composer &&
+      state.composer.el &&
+      state.composer.el.isConnected &&
+      state.composerPin.pinned &&
+      typeof state.composer.setSpec === 'function'
+    ) {
+      state.composer.setSpec(spec);
+      return;
+    }
+
+    closeComposer(false);
+
+    let currentSpec = spec;
+    let isIdle = false;
+    let specVersion = 0;
+    const refItems = []; // { previewUrl, readyPromise: Promise<{blob, ext}> }
+    const objectUrls = [];
+    let isComposing = false;
+    let submitting = false;
+    let synctexResult = null;
+    let latestCropBlob = null;
+    let latestCropUrl = null;
+    let pendingCropPromise = null;
+    let contextPromise = null;
+    let cancelIdleContext = null;
+    let cropPreviewImg = null;
+    let idleStrongEl = null;
+
+    function scheduleDeferredContext(sourceEl, bbox) {
+      if (cancelIdleContext) cancelIdleContext();
+      contextPromise = null;
+      if (!sourceEl || !bbox) return;
+      cancelIdleContext = scheduleIdle(() => {
+        cancelIdleContext = null;
+        if (!contextPromise) {
+          contextPromise = captureContextBlobOnly(sourceEl, bbox).catch(() => null);
+        }
+      }, 60);
+    }
+
+    const titleTextEl = el('span', { text: formatComposerTitle(spec) });
+    const synctexChip = el('span', { className: 'ola-chip ola-chip-blue', style: { display: 'none' } });
+    const previewWrap = el('div', { className: 'ola-composer-preview' });
+    const refStrip = el('div', { className: 'ola-ref-strip' });
+
+    function addRefBlob(rawBlob) {
+      if (!rawBlob || !rawBlob.type.startsWith('image/')) return;
+      if (refItems.length >= 10) {
+        showToast('单条批注最多粘贴 10 张参考图');
+        return;
+      }
+      const previewUrl = URL.createObjectURL(rawBlob);
+      objectUrls.push(previewUrl);
+      const readyPromise = compressRefImage(rawBlob);
+      const item = { previewUrl, readyPromise };
+      refItems.push(item);
+      renderRefStrip();
+    }
+
+    function renderRefStrip() {
+      refStrip.textContent = '';
+      for (const item of refItems) {
+        const thumb = el(
+          'div',
+          { className: 'ola-ref-thumb' },
+          el('img', { src: item.previewUrl, alt: 'reference' }),
+          el('button', {
+            type: 'button',
+            className: 'ola-ref-remove',
+            title: '移除参考图',
+            text: '×',
+            onClick: () => {
+              const idx = refItems.indexOf(item);
+              if (idx >= 0) refItems.splice(idx, 1);
+              renderRefStrip();
+            },
+          })
+        );
+        refStrip.appendChild(thumb);
+      }
+      clampActiveComposerToViewport();
+    }
+
+    const textarea = el('textarea', {
+      className: 'ola-textarea',
+      placeholder: '写下批注修改意见…（支持 Ctrl+V 粘贴参考截图）',
+      dataset: { testid: 'ola-composer-textarea' },
+    });
+
+    textarea.addEventListener('compositionstart', () => {
+      isComposing = true;
+    });
+    textarea.addEventListener('compositionend', () => {
+      setTimeout(() => {
+        isComposing = false;
+      }, 20);
+    });
+
+    const handlePaste = (e) => {
+      const cd = e.clipboardData;
+      if (!cd || !cd.items) return;
+      let handled = false;
+      for (const item of cd.items) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (blob) {
+            addRefBlob(blob);
+            handled = true;
+          }
+        }
+      }
+      if (handled) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const fileInput = el('input', {
+      type: 'file',
+      accept: 'image/*',
+      multiple: true,
+      style: { display: 'none' },
+      onChange: (e) => {
+        const files = e.target.files || [];
+        for (const f of files) addRefBlob(f);
+        fileInput.value = '';
+      },
+    });
+
+    const submitBtn = el('button', {
+      type: 'button',
+      className: 'ola-btn ola-btn-primary',
+      text: '添加批注',
+      dataset: { testid: 'ola-composer-submit' },
+    });
+
+    function applySpecInPlace(nextSpec, isInitial = false) {
+      specVersion += 1;
+      const myVersion = specVersion;
+      if (cancelIdleContext) {
+        cancelIdleContext();
+        cancelIdleContext = null;
+      }
+
+      // If switching from box to text/source selection, remove stale canvas draft box
+      if (nextSpec.targetType === 'pdf_text' || nextSpec.targetType === 'tex_selection') {
+        clearDraft();
+      }
+
+      currentSpec = nextSpec;
+      isIdle = false;
+      submitting = false;
+      synctexResult = null;
+      pendingCropPromise = null;
+      contextPromise = null;
+      latestCropBlob = nextSpec.cropBlob || null;
+      latestCropUrl = null;
+      cropPreviewImg = null;
+      idleStrongEl = null;
+
+      titleTextEl.textContent = formatComposerTitle(nextSpec);
+      synctexChip.textContent = '';
+      synctexChip.style.display = 'none';
+      previewWrap.textContent = '';
+
+      if (nextSpec.targetType === 'pdf_region' || nextSpec.targetType === 'image_file') {
+        if (latestCropBlob) {
+          latestCropUrl = URL.createObjectURL(latestCropBlob);
+          objectUrls.push(latestCropUrl);
+        }
+        cropPreviewImg = el('img', {
+          alt: 'crop preview',
+          onLoad: () => clampActiveComposerToViewport(),
+        });
+        if (latestCropUrl) cropPreviewImg.src = latestCropUrl;
+        previewWrap.appendChild(el('div', { className: 'ola-composer-crop-wrap' }, cropPreviewImg));
+        scheduleDeferredContext(nextSpec.sourceEl, nextSpec.bbox);
+      } else if (nextSpec.quote) {
+        const qClass =
+          nextSpec.targetType === 'tex_selection'
+            ? 'ola-composer-quote ola-code'
+            : 'ola-composer-quote';
+        previewWrap.appendChild(el('div', { className: qClass, text: nextSpec.quote.slice(0, 600) }));
+      }
+
+      submitBtn.disabled = false;
+      submitBtn.textContent = '添加批注';
+      textarea.placeholder = '写下批注修改意见…（支持 Ctrl+V 粘贴参考截图）';
+
+      if (nextSpec.synctexPromise) {
+        nextSpec.synctexPromise.then((hit) => {
+          if (myVersion !== specVersion || !hit || !state.composer || state.composer.el !== popoverEl) {
+            return;
+          }
+          synctexResult = hit;
+          synctexChip.textContent = `${hit.file}${hit.line ? `:L${hit.line}` : ''}`;
+          synctexChip.style.display = 'inline-flex';
+        });
+      }
+
+      if (!isInitial) {
+        clampActiveComposerToViewport();
+        setTimeout(() => textarea.focus(), 10);
+      }
+    }
+
+    function enterIdleState(initialLabel = '批注') {
+      specVersion += 1;
+      if (cancelIdleContext) {
+        cancelIdleContext();
+        cancelIdleContext = null;
+      }
+      clearDraft();
+      currentSpec = null;
+      isIdle = true;
+      submitting = false;
+      synctexResult = null;
+      latestCropBlob = null;
+      latestCropUrl = null;
+      pendingCropPromise = null;
+      contextPromise = null;
+      cropPreviewImg = null;
+
+      // Reset draft text & refs for next comment
+      textarea.value = '';
+      refItems.length = 0;
+      renderRefStrip();
+
+      titleTextEl.textContent = '批注弹窗已固定';
+      synctexChip.textContent = '';
+      synctexChip.style.display = 'none';
+
+      idleStrongEl = el('strong', { text: `已添加 ${initialLabel}` });
+      previewWrap.textContent = '';
+      previewWrap.appendChild(
+        el(
+          'div',
+          { className: 'ola-composer-idle', dataset: { testid: 'ola-composer-idle' } },
+          idleStrongEl,
+          ' · 继续框选或划词可新建'
+        )
+      );
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = '添加批注';
+      textarea.placeholder = '继续在 PDF/图片框选或划词即可新建（可先输入草稿）…';
+      clampActiveComposerToViewport();
+    }
+
+    async function doSubmit() {
+      if (submitting) return;
+      if (isIdle || !currentSpec) {
+        showToast('请先框选区域或划词再提交（草稿会保留）');
+        return;
+      }
+      const text = textarea.value.trim();
+      if (!text) {
+        textarea.focus();
+        return;
+      }
+      submitting = true;
+
+      const submitSpec = currentSpec;
+      const submitSynctex = synctexResult;
+      const submitCropBlob = latestCropBlob;
+      const submitCropUrl = latestCropUrl;
+      const submitPendingCrop = pendingCropPromise;
+      const submitCancelIdleCtx = cancelIdleContext;
+      const submitContextPromise = contextPromise;
+      cancelIdleContext = null;
+
+      scanExistingBuildFingerprint();
+      const activeBbox = state.draft ? { ...state.draft.bbox } : submitSpec.bbox;
+      const nearbyText =
+        submitSpec.targetType === 'pdf_region' && submitSpec.pageEl && activeBbox
+          ? extractNearbyPdfText(submitSpec.pageEl, activeBbox)
+          : submitSpec.nearbyText || null;
+
+      const snapshotRefs = [...refItems];
+      const stayPinnedOpen = Boolean(state.composerPin.pinned);
+      const retainedUrls = stayPinnedOpen
+        ? [submitCropUrl, ...snapshotRefs.map((r) => r.previewUrl)].filter(Boolean)
+        : [...objectUrls];
+      const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+      const optimisticComment = {
+        id: optimisticId,
+        short_id: '…',
+        project_id: projectId,
+        target_type: submitSpec.targetType,
+        page: submitSpec.page || null,
+        build_fingerprint:
+          submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'pdf_text'
+            ? state.currentBuildFingerprint
+            : null,
+        file_path: submitSpec.filePath || null,
+        start_line: submitSpec.startLine || null,
+        end_line: submitSpec.endLine || submitSpec.startLine || null,
+        bbox: activeBbox || null,
+        highlight_rects: submitSpec.highlightRects || null,
+        quote: submitSpec.quote || null,
+        context_before: submitSpec.contextBefore || null,
+        context_after: submitSpec.contextAfter || null,
+        nearby_text: nearbyText,
+        synctex_file: submitSynctex ? submitSynctex.file : null,
+        synctex_line: submitSynctex ? submitSynctex.line : null,
+        crop_url: submitCropUrl,
+        context_url: null,
+        ref_images: snapshotRefs.map((r) => ({ filename: 'pending', url: r.previewUrl })),
+        comment: text,
+        author: { id: '', name: '正在保存…', email: '' },
+        status: 'open',
+        resolution_note: '',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        _optimistic: true,
+      };
+
+      // Optimistic transition: pinned stays open in lightweight idle state; unpinned closes immediately!
+      if (stayPinnedOpen) {
+        enterIdleState('批注');
+      } else {
+        closeComposer(true);
+      }
+      upsertLocalComment(optimisticComment);
+
+      const idleVersionAtSubmit = specVersion;
+
+      const uploadTask = (async () => {
+        try {
+          if (submitPendingCrop) {
+            try {
+              await submitPendingCrop;
+            } catch (_) {}
+          }
+
+          let finalCropBlob = submitCropBlob;
+          let finalContextBlob = null;
+
+          if (
+            (submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'image_file') &&
+            submitSpec.sourceEl &&
+            activeBbox
+          ) {
+            if (!finalCropBlob) {
+              finalCropBlob = await captureCropBlobOnly(submitSpec.sourceEl, activeBbox);
+            }
+            if (submitCancelIdleCtx) submitCancelIdleCtx();
+            const ctxP =
+              submitContextPromise ||
+              captureContextBlobOnly(submitSpec.sourceEl, activeBbox).catch(() => null);
+            finalContextBlob = await ctxP;
+          }
+
+          const compressedRefs = await Promise.all(snapshotRefs.map((r) => r.readyPromise));
+
+          const payload = {
+            target_type: submitSpec.targetType,
+            comment: text,
+            project_name: state.projectName,
+            page: submitSpec.page || null,
+            build_fingerprint:
+              submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'pdf_text'
+                ? state.currentBuildFingerprint
+                : null,
+            pdf_url:
+              submitSpec.targetType === 'pdf_region' ? state.compileMeta.pdfUrl : null,
+            file_path: submitSpec.filePath || null,
+            start_line: submitSpec.startLine || null,
+            end_line: submitSpec.endLine || null,
+            bbox: activeBbox || null,
+            highlight_rects: submitSpec.highlightRects || null,
+            quote: submitSpec.quote || null,
+            context_before: submitSpec.contextBefore || null,
+            context_after: submitSpec.contextAfter || null,
+            nearby_text: nearbyText,
+            synctex_file: submitSynctex ? submitSynctex.file : null,
+            synctex_line: submitSynctex ? submitSynctex.line : null,
+          };
+
+          const fd = new FormData();
+          fd.append('payload', JSON.stringify(payload));
+          if (finalCropBlob) fd.append('crop_image', finalCropBlob, 'crop.png');
+          if (finalContextBlob) fd.append('context_image', finalContextBlob, 'context.jpg');
+          compressedRefs.forEach((cr, idx) => {
+            if (cr && cr.blob) {
+              fd.append('ref_images', cr.blob, `ref_${idx + 1}.${cr.ext || 'jpg'}`);
+            }
+          });
+
+          const res = await fetch(`${API_BASE}/projects/${projectId}/comments`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: fd,
+          });
+          if (!res.ok) {
+            let detail = `HTTP ${res.status}`;
+            try {
+              const errJson = await res.json();
+              if (errJson.detail) detail = String(errJson.detail);
+            } catch (_) {}
+            throw new Error(detail);
+          }
+          const data = await res.json();
+          if (data && data.comment) {
+            upsertLocalComment(data.comment, optimisticId);
+            if (
+              stayPinnedOpen &&
+              isIdle &&
+              specVersion === idleVersionAtSubmit &&
+              idleStrongEl &&
+              idleStrongEl.isConnected
+            ) {
+              idleStrongEl.textContent = `已添加 ${data.comment.short_id}`;
+            }
+            showToast(`已添加批注 ${data.comment.short_id}`);
+          } else {
+            removeLocalComment(optimisticId);
+          }
+        } catch (err) {
+          removeLocalComment(optimisticId);
+          showToast(`保存失败：${err.message}`, { duration: 4500 });
+        } finally {
+          setTimeout(() => {
+            for (const u of retainedUrls) URL.revokeObjectURL(u);
+          }, 1500);
+        }
+      })();
+
+      state.pendingUploads.add(uploadTask);
+      uploadTask.finally(() => state.pendingUploads.delete(uploadTask));
+    }
+
+    submitBtn.addEventListener('click', doSubmit);
+
+    textarea.addEventListener('keydown', (e) => {
+      if (e.isComposing || isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeComposer(false);
+        return;
+      }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || !e.shiftKey)) {
+        e.preventDefault();
+        doSubmit();
+      }
+    });
+
+    const pinBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: `ola-icon-btn${state.composerPin.pinned ? ' ola-pinned' : ''}`,
+        dataset: { testid: 'ola-composer-pin' },
+        'aria-pressed': String(state.composerPin.pinned),
+        title: state.composerPin.pinned
+          ? '已固定弹窗位置（点击取消固定，恢复跟随选区）'
+          : '固定弹窗位置（后续新建批注均在此处打开）',
+        onClick: (e) => {
+          e.stopPropagation();
+          if (state.composerPin.pinned) {
+            state.composerPin = { pinned: false, left: null, top: null };
+            saveComposerPinState(state.composerPin);
+            updatePinButtonUI();
+            showToast('已取消固定位置，恢复跟随选区');
+            if (isIdle) {
+              closeComposer(false);
+            }
+          } else {
+            const rect = popoverEl.getBoundingClientRect();
+            const pos = clampComposerPosition(popoverEl, rect.left, rect.top);
+            state.composerPin = { pinned: true, left: pos.left, top: pos.top };
+            saveComposerPinState(state.composerPin);
+            updatePinButtonUI();
+            showToast('已固定批注弹窗位置');
+          }
+        },
+      },
+      ICONS.pin()
+    );
+
+    function updatePinButtonUI() {
+      const pinned = Boolean(state.composerPin.pinned);
+      pinBtn.classList.toggle('ola-pinned', pinned);
+      pinBtn.setAttribute('aria-pressed', String(pinned));
+      pinBtn.title = pinned
+        ? '已固定弹窗位置（点击取消固定，恢复跟随选区）'
+        : '固定弹窗位置（后续新建批注均在此处打开）';
+    }
+
+    const composerHeaderEl = el(
+      'div',
+      {
+        className: 'ola-composer-header',
+        dataset: { testid: 'ola-composer-header' },
+        title: '按住拖拽移动弹窗位置',
+      },
+      el(
+        'div',
+        { className: 'ola-composer-title' },
+        titleTextEl,
+        synctexChip
+      ),
+      el(
+        'div',
+        { className: 'ola-btn-row', style: { gap: '4px', flexShrink: '0' } },
+        pinBtn,
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'ola-icon-btn',
+            dataset: { testid: 'ola-composer-close' },
+            title: '关闭 (Esc)',
+            onClick: () => closeComposer(false),
+          },
+          ICONS.close()
+        )
+      )
+    );
+
+    composerHeaderEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target && e.target instanceof Element && e.target.closest('button, a, input, select')) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origRect = popoverEl.getBoundingClientRect();
+      let lastPos = { left: origRect.left, top: origRect.top };
+
+      popoverEl.classList.add('ola-dragging');
+      composerHeaderEl.classList.add('ola-dragging');
+      state.isDraggingComposer = true;
+
+      const onMove = (ev) => {
+        ev.preventDefault();
+        lastPos = applyComposerPosition(
+          popoverEl,
+          origRect.left + (ev.clientX - startX),
+          origRect.top + (ev.clientY - startY)
+        );
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        state.isDraggingComposer = false;
+        popoverEl.classList.remove('ola-dragging');
+        composerHeaderEl.classList.remove('ola-dragging');
+        if (state.composerPin.pinned) {
+          state.composerPin = { pinned: true, left: lastPos.left, top: lastPos.top };
+          saveComposerPinState(state.composerPin);
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+
+    const popoverEl = el(
+      'div',
+      {
+        className: 'ola-composer',
+        dataset: { testid: 'ola-composer' },
+        onPaste: handlePaste,
+      },
+      composerHeaderEl,
+      previewWrap,
+      el('div', { className: 'ola-composer-body' }, textarea, refStrip, fileInput),
+      el(
+        'div',
+        { className: 'ola-composer-footer' },
+        el(
+          'div',
+          { className: 'ola-btn-row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'ola-icon-btn',
+              title: '添加参考截图 (或直接 Ctrl+V)',
+              onClick: () => fileInput.click(),
+            },
+            ICONS.image()
+          ),
+          el('span', { className: 'ola-composer-hint', text: 'Enter 提交 · Ctrl+V 贴图' })
+        ),
+        el(
+          'div',
+          { className: 'ola-btn-row' },
+          el('button', {
+            type: 'button',
+            className: 'ola-btn',
+            text: '取消',
+            onClick: () => closeComposer(false),
+          }),
+          submitBtn
+        )
+      )
+    );
+
+    applySpecInPlace(spec, true);
+    rootEl.appendChild(popoverEl);
+    positionPopover(popoverEl, spec.anchorRect);
+
+    state.composer = {
+      el: popoverEl,
+      objectUrls,
+      get isIdle() {
+        return isIdle;
+      },
+      setSpec: (nextSpec) => applySpecInPlace(nextSpec, false),
+      cancelIdleContext: () => {
+        if (cancelIdleContext) cancelIdleContext();
+      },
+      updatePreview: (sourceEl, newBbox) => {
+        if (currentSpec) currentSpec.bbox = newBbox;
+        scheduleDeferredContext(sourceEl, newBbox);
+        pendingCropPromise = captureCropBlobOnly(sourceEl, newBbox)
+          .then((blob) => {
+            latestCropBlob = blob;
+            const nextUrl = URL.createObjectURL(blob);
+            objectUrls.push(nextUrl);
+            latestCropUrl = nextUrl;
+            if (cropPreviewImg) cropPreviewImg.src = nextUrl;
+          })
+          .catch(() => {});
+        return pendingCropPromise;
+      },
+    };
+
+    setTimeout(() => textarea.focus(), 10);
+  }
+
+  // ---------------------------------------------------------------------------
+  // PDF Box Mode Banner & Toolbar Button (localStorage persisted)
+  // ---------------------------------------------------------------------------
+  let boxBannerEl = null;
+
+  function updateBoxBannerPosition() {
+    if (!state.boxMode) {
+      if (boxBannerEl && boxBannerEl.parentNode) boxBannerEl.parentNode.removeChild(boxBannerEl);
+      boxBannerEl = null;
+      return;
+    }
+    const viewer = document.querySelector('.pdf-viewer, .pdfjs-viewer-outer');
+    if (!viewer) return;
+    const rect = viewer.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    if (!boxBannerEl) {
+      boxBannerEl = el(
+        'div',
+        { className: 'ola-box-banner', dataset: { testid: 'ola-box-banner' } },
+        el('span', { text: '强制框选模式 · 任意位置拖拽画框（可跨文字）· 按 Esc 退出' }),
+        el('button', {
+          type: 'button',
+          className: 'ola-box-banner-exit',
+          text: '退出',
+          onClick: () => setBoxMode(false),
+        })
+      );
+      rootEl.appendChild(boxBannerEl);
+    }
+    boxBannerEl.style.left = `${rect.left}px`;
+    boxBannerEl.style.top = `${rect.top}px`;
+    boxBannerEl.style.width = `${rect.width}px`;
+  }
+
+  function setBoxMode(enabled) {
+    state.boxMode = Boolean(enabled);
+    savePersistedBoxMode(state.boxMode);
+    const pdfPane = document.querySelector('.pdf-viewer, .pdfjs-viewer-outer');
+    if (pdfPane) {
+      pdfPane.classList.toggle('ola-pdf-box-mode', state.boxMode);
+    }
+    const btn = document.getElementById('ola-pdf-box-btn');
+    if (btn) {
+      btn.classList.toggle('ola-active', state.boxMode);
+      btn.setAttribute('aria-pressed', String(state.boxMode));
+    }
+    if (!state.boxMode) {
+      clearDraft();
+    } else {
+      hideFloatPill();
+    }
+    updateBoxBannerPosition();
+  }
+
+  function ensurePdfToolbarButton() {
+    const existing = document.getElementById('ola-pdf-box-btn');
+    if (existing && existing.isConnected) {
+      existing.classList.toggle('ola-active', state.boxMode);
+      existing.setAttribute('aria-pressed', String(state.boxMode));
+      return;
+    }
+    const container =
+      document.querySelector('.toolbar-pdf-hybrid .toolbar-pdf-left') ||
+      document.querySelector('.toolbar-pdf-hybrid') ||
+      document.querySelector('.toolbar-pdf');
+    if (!container) return;
+
+    const btn = el(
+      'button',
+      {
+        id: 'ola-pdf-box-btn',
+        type: 'button',
+        className: `ola-pdf-box-btn${state.boxMode ? ' ola-active' : ''}`,
+        title: '强制框选模式（可跨文字起手框选，快捷键 B；普通模式下在图片/空白区直接拖拽即可画框）',
+        'aria-pressed': String(state.boxMode),
+        dataset: { testid: 'ola-pdf-box-btn' },
+        onClick: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setBoxMode(!state.boxMode);
+        },
+      },
+      ICONS.box(),
+      el('span', { text: '框选批注' })
+    );
+    container.appendChild(btn);
+  }
+
+  // ---------------------------------------------------------------------------
+  // PDF Page Layers, Smart Non-Text Drag-to-Box, and Forced Box Mode
+  // ---------------------------------------------------------------------------
+  function isStalePdfComment(comment) {
+    if (!comment.build_fingerprint || !state.currentBuildFingerprint) return false;
+    return comment.build_fingerprint !== state.currentBuildFingerprint;
+  }
+
+  function isPointOnPdfText(clientX, clientY, target, pageEl) {
+    // Direct hit on a non-empty .textLayer span
+    if (target && target instanceof Element) {
+      const directSpan = target.closest('.textLayer span');
+      if (directSpan && (directSpan.textContent || '').trim().length > 0) {
+        const r = directSpan.getBoundingClientRect();
+        if (
+          r.width > 0 &&
+          r.height > 0 &&
+          clientX >= r.left - 2 &&
+          clientX <= r.right + 2 &&
+          clientY >= r.top - 2 &&
+          clientY <= r.bottom + 2
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // Check elementsFromPoint in case a transparent wrapper sat above span
+    if (typeof document.elementsFromPoint === 'function') {
+      const hits = document.elementsFromPoint(clientX, clientY);
+      for (const h of hits) {
+        if (h.matches && h.matches('.textLayer span') && (h.textContent || '').trim().length > 0) {
+          const r = h.getBoundingClientRect();
+          if (
+            r.width > 0 &&
+            r.height > 0 &&
+            clientX >= r.left - 2 &&
+            clientX <= r.right + 2 &&
+            clientY >= r.top - 2 &&
+            clientY <= r.bottom + 2
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+
+    // Also inspect nearby spans inside this page's .textLayer within 2px tolerance
+    const textLayer = pageEl && pageEl.querySelector('.textLayer');
+    if (textLayer) {
+      const spans = textLayer.querySelectorAll('span');
+      for (const sp of spans) {
+        if ((sp.textContent || '').trim().length === 0) continue;
+        const r = sp.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (
+          clientX >= r.left - 2 &&
+          clientX <= r.right + 2 &&
+          clientY >= r.top - 2 &&
+          clientY <= r.bottom + 2
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function bindPdfPageLayer(pageEl) {
+    const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+    if (!pageNum) return null;
+
+    let layer = pageEl.querySelector(':scope > .ola-page-layer');
+    if (!layer) {
+      layer = el('div', { className: 'ola-page-layer', dataset: { page: String(pageNum) } });
+      layer.addEventListener('mousedown', (e) => {
+        if (!state.boxMode || e.button !== 0) return;
+        if (e.target.closest('.ola-box-pin, .ola-draft-box')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        startBoxDraw(
+          { clientX: e.clientX, clientY: e.clientY },
+          { clientX: e.clientX, clientY: e.clientY },
+          { kind: 'pdf', containerEl: layer, pageEl, page: pageNum }
+        );
+      });
+      pageEl.appendChild(layer);
+    }
+    return layer;
+  }
+
+  // Smart intent routing in normal mode: drag on non-text PDF areas -> auto box draw!
+  document.addEventListener('mousedown', (e) => {
+    if (state.boxMode) return;
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!e.target || !(e.target instanceof Element)) return;
+    if (e.target.closest('#ola-root, .ola-box-pin, .ola-draft-box')) return;
+    if (e.target.closest('.annotationLayer a, .annotationLayer button, .annotationLayer input')) return;
+
+    const pageEl = e.target.closest('.pdfViewer .page[data-page-number]');
+    if (!pageEl) return;
+
+    // Text spans keep 100% native text selection + dblclick SyncTeX!
+    if (isPointOnPdfText(e.clientX, e.clientY, e.target, pageEl)) return;
+
+    const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+    if (!pageNum) return;
+    const layer = bindPdfPageLayer(pageEl);
+    if (!layer) return;
+
+    const downX = e.clientX;
+    const downY = e.clientY;
+    let promoted = false;
+
+    const cleanupPending = () => {
+      window.removeEventListener('mousemove', onPendingMove);
+      window.removeEventListener('mouseup', onPendingUp);
+    };
+
+    const onPendingMove = (ev) => {
+      if (promoted) return;
+      const dist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+      if (dist < SMART_DRAG_THRESHOLD_PX) return;
+
+      promoted = true;
+      cleanupPending();
+      ev.preventDefault();
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch (_) {}
+      hideFloatPill();
+
+      const pdfPane = document.querySelector('.pdf-viewer, .pdfjs-viewer-outer');
+      if (pdfPane) pdfPane.classList.add('ola-smart-drawing');
+
+      startBoxDraw(
+        { clientX: downX, clientY: downY },
+        { clientX: ev.clientX, clientY: ev.clientY },
+        {
+          kind: 'pdf',
+          containerEl: layer,
+          pageEl,
+          page: pageNum,
+          onDone: () => {
+            if (pdfPane) pdfPane.classList.remove('ola-smart-drawing');
+          },
+        }
+      );
+    };
+
+    const onPendingUp = () => {
+      cleanupPending();
+    };
+
+    window.addEventListener('mousemove', onPendingMove);
+    window.addEventListener('mouseup', onPendingUp);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Spotlight Highlighting, Tag Collision Avoidance (< 24px), & Pin Passthrough
+  // ---------------------------------------------------------------------------
+  function applySpotlightClasses() {
+    const activeId = state.spotlightCommentId || state.flashingCommentId || null;
+    const containers = [
+      ...document.querySelectorAll('.pdfViewer .page > .ola-page-layer'),
+      imageOverlayEl,
+    ];
+    for (const container of containers) {
+      if (!container) continue;
+      let hasMatchingPin = false;
+      const pins = container.querySelectorAll(':scope > .ola-box-pin');
+      for (const pin of pins) {
+        const isTarget = Boolean(activeId && pin.dataset.commentId === activeId);
+        pin.classList.toggle('ola-spotlight', isTarget);
+        if (isTarget) hasMatchingPin = true;
+      }
+      container.classList.toggle('ola-has-spotlight', hasMatchingPin);
+    }
+  }
+
+  function setSpotlight(commentId) {
+    if (state.spotlightCommentId === commentId) return;
+    state.spotlightCommentId = commentId || null;
+    applySpotlightClasses();
+  }
+
+  function layoutContainerTags(containerEl) {
+    if (!containerEl || !containerEl.isConnected) return;
+    const cRect = containerEl.getBoundingClientRect();
+    if (!cRect.width || !cRect.height) return;
+
+    const pins = Array.from(containerEl.querySelectorAll(':scope > .ola-box-pin'));
+    if (pins.length === 0) return;
+
+    // Deterministic order: top-to-bottom, left-to-right, then shortId
+    const entries = pins
+      .map((pin) => {
+        const tag = pin.querySelector(':scope > .ola-box-tag');
+        if (!tag) return null;
+        const x = parseFloat(pin.style.left) / 100 || 0;
+        const y = parseFloat(pin.style.top) / 100 || 0;
+        const w = parseFloat(pin.style.width) / 100 || 0;
+        const h = parseFloat(pin.style.height) / 100 || 0;
+        const label = tag.textContent || '';
+        const tagW = Math.max(26, tag.offsetWidth || label.length * 7 + 12);
+        return {
+          pin,
+          tag,
+          shortId: label,
+          leftPx: x * cRect.width,
+          topPx: y * cRect.height,
+          rightPx: (x + w) * cRect.width,
+          bottomPx: (y + h) * cRect.height,
+          tagW,
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.topPx - b.topPx || a.leftPx - b.leftPx || a.shortId.localeCompare(b.shortId));
+
+    const placed = []; // { cx, cy, left, top, w, h }
+    const tagH = 18;
+
+    function collides(left, top, w) {
+      const cx = left + w / 2;
+      const cy = top + tagH / 2;
+      for (const p of placed) {
+        // Check corner anchor distance (< 24px) AND actual tag rectangle overlap
+        if (Math.hypot(left - p.left, top - p.top) < TAG_COLLISION_DIST_PX) return true;
+        if (Math.hypot(cx - p.cx, cy - p.cy) < TAG_COLLISION_DIST_PX) return true;
+        if (Math.abs(cx - p.cx) < (w + p.w) / 2 + 2 && Math.abs(cy - p.cy) < tagH + 2) return true;
+      }
+      return false;
+    }
+
+    for (const item of entries) {
+      const candidates = [
+        { pos: 'tl', left: item.leftPx - 2, top: item.topPx - 19, shiftX: null },
+        { pos: 'tr', left: item.rightPx + 2 - item.tagW, top: item.topPx - 19, shiftX: null },
+        { pos: 'bl', left: item.leftPx - 2, top: item.bottomPx + 1, shiftX: null },
+        { pos: 'br', left: item.rightPx + 2 - item.tagW, top: item.bottomPx + 1, shiftX: null },
+      ];
+
+      let chosen = candidates.find((cand) => !collides(cand.left, cand.top, item.tagW));
+
+      // If all 4 corners collide (e.g. 5+ identical overlapping boxes), stagger horizontally along top edge
+      if (!chosen) {
+        let step = 1;
+        while (step <= 12) {
+          const offset = step * (item.tagW + 4);
+          const candLeft = item.leftPx - 2 + offset;
+          const candTop = item.topPx - 19;
+          if (!collides(candLeft, candTop, item.tagW)) {
+            chosen = { pos: 'tl', left: candLeft, top: candTop, shiftX: -2 + offset };
+            break;
+          }
+          step += 1;
+        }
+      }
+      if (!chosen) chosen = candidates[0];
+
+      item.tag.className = `ola-box-tag ola-tag-${chosen.pos}`;
+      item.tag.dataset.tagPos = chosen.shiftX !== null ? 'tl-stack' : chosen.pos;
+      if (chosen.shiftX !== null) {
+        item.tag.style.left = `${chosen.shiftX}px`;
+      } else {
+        item.tag.style.left = '';
+      }
+
+      placed.push({
+        left: chosen.left,
+        top: chosen.top,
+        cx: chosen.left + item.tagW / 2,
+        cy: chosen.top + tagH / 2,
+        w: item.tagW,
+        h: tagH,
+      });
+    }
+  }
+
+  function layoutAllVisibleTags() {
+    document.querySelectorAll('.pdfViewer .page > .ola-page-layer').forEach((layer) => {
+      layoutContainerTags(layer);
+    });
+    if (imageOverlayEl.style.display !== 'none') {
+      layoutContainerTags(imageOverlayEl);
+    }
+  }
+
+  function buildBoxPinElement(c, containerEl, zIndex, makeDrawCtx) {
+    const stale = (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') && isStalePdfComment(c);
+    const activeId = state.spotlightCommentId || state.flashingCommentId;
+    const isSpot = Boolean(activeId && activeId === c.id);
+
+    const tagEl = el('div', {
+      className: 'ola-box-tag ola-tag-tl',
+      dataset: { tagPos: 'tl' },
+      text: c.short_id,
+    });
+
+    const pin = el(
+      'div',
+      {
+        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
+        dataset: { commentId: c.id, shortId: c.short_id },
+        title: `[${c.short_id}] ${c.comment}`,
+        style: { zIndex: String(zIndex) },
+      },
+      tagEl
+    );
+    applyBoxStyles(pin, c.bbox);
+
+    pin.addEventListener('mouseenter', () => {
+      if (!state.isDrawingBox) setSpotlight(c.id);
+    });
+    pin.addEventListener('mouseleave', () => {
+      if (state.spotlightCommentId === c.id) setSpotlight(null);
+    });
+
+    // Click (< 6px) selects old box & opens drawer; Drag (>= 6px) passes straight through to draw a new box!
+    pin.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const downX = e.clientX;
+      const downY = e.clientY;
+      let promoted = false;
+
+      const cleanup = () => {
+        window.removeEventListener('mousemove', onPinMove);
+        window.removeEventListener('mouseup', onPinUp);
+      };
+
+      const onPinMove = (ev) => {
+        if (promoted) return;
+        const dist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+        if (dist < PIN_DRAG_PASSTHROUGH_PX) return;
+
+        promoted = true;
+        cleanup();
+        ev.preventDefault();
+        setSpotlight(null);
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch (_) {}
+        hideFloatPill();
+
+        const drawCtx = makeDrawCtx();
+        if (!drawCtx) return;
+        startBoxDraw(
+          { clientX: downX, clientY: downY },
+          { clientX: ev.clientX, clientY: ev.clientY },
+          drawCtx
+        );
+      };
+
+      const onPinUp = () => {
+        cleanup();
+        if (!promoted) {
+          setSpotlight(c.id);
+          openDrawer(c.id);
+        }
+      };
+
+      window.addEventListener('mousemove', onPinMove);
+      window.addEventListener('mouseup', onPinUp);
+    });
+
+    return pin;
+  }
+
+  function renderPdfPageLayer(pageEl) {
+    const layer = bindPdfPageLayer(pageEl);
+    if (!layer) return;
+    const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+
+    const visibleComments = state.comments
+      .filter((c) => {
+        if (c.status !== 'open') return false;
+        if (c.target_type !== 'pdf_region' && c.target_type !== 'pdf_text') return false;
+        if (c.page !== pageNum) return false;
+        if (!c.bbox) return false;
+        if (isStalePdfComment(c) && state.flashingCommentId !== c.id) return false;
+        return true;
+      })
+      // Inverse-area ordering: largest area gets lowest z-index, smallest nested box always stays on top!
+      .sort((a, b) => {
+        const areaA = (a.bbox.w || 0) * (a.bbox.h || 0);
+        const areaB = (b.bbox.w || 0) * (b.bbox.h || 0);
+        return areaB - areaA || String(a.short_id).localeCompare(String(b.short_id));
+      });
+
+    const sig = visibleComments
+      .map((c) => `${c.id}:${c.short_id}:${isStalePdfComment(c) ? 1 : 0}:${state.flashingCommentId === c.id ? 1 : 0}`)
+      .join('|');
+    if (layer.dataset.renderSig === sig) {
+      applySpotlightClasses();
+      return;
+    }
+    layer.dataset.renderSig = sig;
+
+    const activeDraftEl = state.draft && state.draft.containerEl === layer ? state.draft.boxEl : null;
+    layer.textContent = '';
+    if (activeDraftEl) layer.appendChild(activeDraftEl);
+
+    const makePdfDrawCtx = () => {
+      const pdfPane = document.querySelector('.pdf-viewer, .pdfjs-viewer-outer');
+      if (pdfPane) pdfPane.classList.add('ola-smart-drawing');
+      return {
+        kind: 'pdf',
+        containerEl: layer,
+        pageEl,
+        page: pageNum,
+        onDone: () => {
+          if (pdfPane) pdfPane.classList.remove('ola-smart-drawing');
+        },
+      };
+    };
+
+    visibleComments.forEach((c, idx) => {
+      const pin = buildBoxPinElement(c, layer, 10 + idx, makePdfDrawCtx);
+      layer.appendChild(pin);
+    });
+
+    layoutContainerTags(layer);
+    applySpotlightClasses();
+  }
+
+  function renderAllPdfPageLayers() {
+    const pages = document.querySelectorAll('.pdfViewer .page[data-page-number]');
+    pages.forEach((p) => renderPdfPageLayer(p));
+    const pdfPane = document.querySelector('.pdf-viewer, .pdfjs-viewer-outer');
+    if (pdfPane) {
+      pdfPane.classList.toggle('ola-pdf-box-mode', state.boxMode);
+    }
+  }
+
+  function startBoxDraw(startPt, curPt, ctx) {
+    // Keep Composer DOM intact if already open & pinned (zero flicker!)
+    if (!(state.composer && state.composerPin.pinned)) {
+      closeComposer(false);
+    }
+    clearDraft();
+    hideFloatPill();
+
+    const rect = ctx.containerEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      if (ctx.onDone) ctx.onDone();
+      return;
+    }
+
+    state.isDrawingBox = true;
+    ctx.containerEl.classList.add('ola-drawing-active');
+
+    const startX = clamp((startPt.clientX - rect.left) / rect.width, 0, 1);
+    const startY = clamp((startPt.clientY - rect.top) / rect.height, 0, 1);
+
+    const boxEl = el('div', { className: 'ola-draft-box' });
+    ctx.containerEl.appendChild(boxEl);
+
+    function computeBbox(clientX, clientY) {
+      const curX = clamp((clientX - rect.left) / rect.width, 0, 1);
+      const curY = clamp((clientY - rect.top) / rect.height, 0, 1);
+      return {
+        x: Math.min(startX, curX),
+        y: Math.min(startY, curY),
+        w: Math.max(0.002, Math.abs(curX - startX)),
+        h: Math.max(0.002, Math.abs(curY - startY)),
+      };
+    }
+
+    let bbox = computeBbox(curPt.clientX, curPt.clientY);
+    applyBoxStyles(boxEl, bbox);
+
+    const onMove = (ev) => {
+      bbox = computeBbox(ev.clientX, ev.clientY);
+      applyBoxStyles(boxEl, bbox);
+    };
+
+    const onUp = async () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      state.isDrawingBox = false;
+      ctx.containerEl.classList.remove('ola-drawing-active');
+      if (ctx.onDone) ctx.onDone();
+
+      const pxW = bbox.w * rect.width;
+      const pxH = bbox.h * rect.height;
+      if (pxW < 8 || pxH < 8) {
+        if (boxEl.parentNode) boxEl.parentNode.removeChild(boxEl);
+        return;
+      }
+
+      const sourceEl =
+        ctx.kind === 'pdf'
+          ? ctx.pageEl.querySelector('canvas')
+          : ctx.imageEl;
+
+      if (!sourceEl) {
+        if (boxEl.parentNode) boxEl.parentNode.removeChild(boxEl);
+        showToast('未检测到已渲染画布，请稍候重试');
+        return;
+      }
+
+      const draftObj = { ...ctx, bbox, boxEl };
+      state.draft = draftObj;
+      attachDraftHandles(draftObj, (updatedDraft) => {
+        if (state.composer && state.composer.updatePreview) {
+          state.composer.updatePreview(sourceEl, updatedDraft.bbox);
+        }
+      });
+
+      try {
+        const cropBlob = await captureCropBlobOnly(sourceEl, bbox);
+        const boxRect = boxEl.getBoundingClientRect();
+        openComposer({
+          targetType: ctx.kind === 'pdf' ? 'pdf_region' : 'image_file',
+          anchorRect: boxRect,
+          page: ctx.page || null,
+          pageEl: ctx.pageEl || null,
+          filePath: ctx.filePath || null,
+          bbox,
+          sourceEl,
+          cropBlob,
+        });
+      } catch (err) {
+        clearDraft();
+        showToast(`截取区域失败：${err.message}`);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }
+
+  // ---------------------------------------------------------------------------
+  // PDF Normal Mode Text Selection (non-intrusive with dblclick SyncTeX)
+  // ---------------------------------------------------------------------------
+  document.addEventListener(
+    'dblclick',
+    (e) => {
+      if (e.target && e.target.closest && e.target.closest('.pdfViewer')) {
+        state.dblClickTimestamp = Date.now();
+        if (state.pdfSelectionTimer) {
+          clearTimeout(state.pdfSelectionTimer);
+          state.pdfSelectionTimer = null;
+        }
+        hideFloatPill();
+      }
+    },
+    true
+  );
+
+  function handlePdfTextSelection(e) {
+    const pinnedOpen = Boolean(state.composer && state.composerPin.pinned);
+    if (state.boxMode || state.isDrawingBox) return;
+    if (!pinnedOpen && (state.draft || state.composer)) return;
+    if (e.detail >= 2) return;
+    if (Date.now() - state.dblClickTimestamp < 400) return;
+
+    if (state.pdfSelectionTimer) clearTimeout(state.pdfSelectionTimer);
+    state.pdfSelectionTimer = setTimeout(() => {
+      state.pdfSelectionTimer = null;
+      const isPinnedNow = Boolean(state.composer && state.composerPin.pinned);
+      if (state.boxMode || state.isDrawingBox || Date.now() - state.dblClickTimestamp < 400) return;
+      if (!isPinnedNow && (state.draft || state.composer)) return;
+
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+      const quote = sel.toString().trim();
+      if (!quote || quote.length < 1) return;
+
+      const range = sel.getRangeAt(0);
+      const commonNode =
+        range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+          ? range.commonAncestorContainer
+          : range.commonAncestorContainer.parentElement;
+      if (!commonNode) return;
+
+      const textLayer = commonNode.closest('.textLayer');
+      if (!textLayer) return;
+      const pageEl = textLayer.closest('.page[data-page-number]');
+      if (!pageEl) return;
+
+      const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+      if (!pageNum) return;
+
+      const pageRect = pageEl.getBoundingClientRect();
+      if (!pageRect.width || !pageRect.height) return;
+
+      const clientRects = Array.from(range.getClientRects()).filter(
+        (r) => r.width > 1 && r.height > 1
+      );
+      if (clientRects.length === 0) return;
+
+      let minL = Infinity;
+      let minT = Infinity;
+      let maxR = -Infinity;
+      let maxB = -Infinity;
+      const highlightRects = [];
+      for (const r of clientRects) {
+        minL = Math.min(minL, r.left);
+        minT = Math.min(minT, r.top);
+        maxR = Math.max(maxR, r.right);
+        maxB = Math.max(maxB, r.bottom);
+        highlightRects.push({
+          x: clamp((r.left - pageRect.left) / pageRect.width, 0, 1),
+          y: clamp((r.top - pageRect.top) / pageRect.height, 0, 1),
+          w: clamp(r.width / pageRect.width, 0.001, 1),
+          h: clamp(r.height / pageRect.height, 0.001, 1),
+        });
+      }
+
+      const bbox = {
+        x: clamp((minL - pageRect.left) / pageRect.width, 0, 1),
+        y: clamp((minT - pageRect.top) / pageRect.height, 0, 1),
+        w: clamp((maxR - minL) / pageRect.width, 0.002, 1),
+        h: clamp((maxB - minT) / pageRect.height, 0.002, 1),
+      };
+
+      const fullText = (textLayer.textContent || '').replace(/\s+/g, ' ');
+      const normQuote = quote.replace(/\s+/g, ' ');
+      const idx = fullText.indexOf(normQuote);
+      const contextBefore = idx > 0 ? fullText.slice(Math.max(0, idx - 80), idx).trim() : '';
+      const contextAfter =
+        idx >= 0 ? fullText.slice(idx + normQuote.length, idx + normQuote.length + 80).trim() : '';
+
+      const anchorRect = { left: minL, top: minT, right: maxR, bottom: maxB };
+      const openPdfTextComposer = () => {
+        const synctexPromise = lookupSyncTeX(pageEl, pageNum, bbox);
+        openComposer({
+          targetType: 'pdf_text',
+          anchorRect,
+          page: pageNum,
+          pageEl,
+          bbox,
+          highlightRects,
+          quote,
+          contextBefore,
+          contextAfter,
+          synctexPromise,
+        });
+      };
+
+      // If Composer is already open & pinned, update in-place directly on mouseup!
+      if (state.composer && state.composerPin.pinned) {
+        hideFloatPill();
+        openPdfTextComposer();
+      } else {
+        showFloatPill(anchorRect, openPdfTextComposer);
+      }
+    }, 140);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Image File Preview Direct Box Overlay (React-DOM-Safe Fixed Portal)
+  // ---------------------------------------------------------------------------
+  const imageOverlayEl = el(
+    'div',
+    {
+      className: 'ola-image-overlay',
+      dataset: { testid: 'ola-image-overlay' },
+      style: { display: 'none' },
+    },
+    el('div', { className: 'ola-image-hint', text: '直接拖拽画框添加批注' })
+  );
+  rootEl.appendChild(imageOverlayEl);
+
+  imageOverlayEl.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('.ola-box-pin, .ola-draft-box')) return;
+    if (!state.activeImageEl || !state.activeImageEl.complete || !state.activeImageEl.naturalWidth) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const filePath = resolveFilePath(state.activeImageEl.getAttribute('alt') || '', 'file');
+    state.activeImagePath = filePath;
+    startBoxDraw(
+      { clientX: e.clientX, clientY: e.clientY },
+      { clientX: e.clientX, clientY: e.clientY },
+      { kind: 'image', containerEl: imageOverlayEl, imageEl: state.activeImageEl, filePath }
+    );
+  });
+
+  function renderImageOverlayBoxes() {
+    const activeDraftEl =
+      state.draft && state.draft.containerEl === imageOverlayEl ? state.draft.boxEl : null;
+
+    imageOverlayEl.querySelectorAll('.ola-box-pin').forEach((n) => n.remove());
+    if (activeDraftEl && !activeDraftEl.isConnected) {
+      imageOverlayEl.appendChild(activeDraftEl);
+    }
+
+    if (!state.activeImageEl || !state.activeImagePath) return;
+
+    const matching = state.comments
+      .filter(
+        (c) =>
+          c.status === 'open' &&
+          c.target_type === 'image_file' &&
+          c.bbox &&
+          c.file_path === state.activeImagePath
+      )
+      .sort((a, b) => {
+        const areaA = (a.bbox.w || 0) * (a.bbox.h || 0);
+        const areaB = (b.bbox.w || 0) * (b.bbox.h || 0);
+        return areaB - areaA || String(a.short_id).localeCompare(String(b.short_id));
+      });
+
+    const makeImgDrawCtx = () => {
+      if (!state.activeImageEl || !state.activeImageEl.complete || !state.activeImageEl.naturalWidth) {
+        return null;
+      }
+      const filePath = resolveFilePath(state.activeImageEl.getAttribute('alt') || '', 'file');
+      state.activeImagePath = filePath;
+      return {
+        kind: 'image',
+        containerEl: imageOverlayEl,
+        imageEl: state.activeImageEl,
+        filePath,
+      };
+    };
+
+    matching.forEach((c, idx) => {
+      const pin = buildBoxPinElement(c, imageOverlayEl, 10 + idx, makeImgDrawCtx);
+      imageOverlayEl.appendChild(pin);
+    });
+
+    layoutContainerTags(imageOverlayEl);
+    applySpotlightClasses();
+  }
+
+  function syncImageOverlay() {
+    const img = document.querySelector('.file-view img[src*="/blob/"]');
+    if (!img || !img.complete || !img.naturalWidth) {
+      state.activeImageEl = null;
+      state.activeImagePath = null;
+      imageOverlayEl.style.display = 'none';
+      return;
+    }
+
+    const r = img.getBoundingClientRect();
+    const fv = img.closest('.file-view');
+    const fvRect = fv ? fv.getBoundingClientRect() : r;
+
+    if (r.width < 20 || r.height < 20 || r.bottom <= fvRect.top || r.top >= fvRect.bottom) {
+      imageOverlayEl.style.display = 'none';
+      return;
+    }
+
+    const resolvedPath = resolveFilePath(img.getAttribute('alt') || '', 'file');
+    const pathChanged = state.activeImagePath !== resolvedPath || state.activeImageEl !== img;
+    state.activeImageEl = img;
+    state.activeImagePath = resolvedPath;
+
+    imageOverlayEl.style.display = 'block';
+    imageOverlayEl.style.left = `${r.left}px`;
+    imageOverlayEl.style.top = `${r.top}px`;
+    imageOverlayEl.style.width = `${r.width}px`;
+    imageOverlayEl.style.height = `${r.height}px`;
+
+    if (pathChanged) {
+      renderImageOverlayBoxes();
+      if (state.drawerOpen && state.filterScope === 'current' && !state.tokenPanelOpen) {
+        renderDrawerBody();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // .tex Source Selection (CodeMirror 6 state primary + DOM fallback)
+  // ---------------------------------------------------------------------------
+  function findCodeMirrorView(editorEl) {
+    if (!editorEl) return null;
+    const content = editorEl.querySelector('.cm-content');
+    const candidates = [content, editorEl, editorEl.querySelector('.cm-scroller')];
+    for (const node of candidates) {
+      if (!node) continue;
+      if (node.cmView && node.cmView.view && node.cmView.view.state) {
+        return node.cmView.view;
+      }
+      if (node.cmTile && node.cmTile.view && node.cmTile.view.state) {
+        return node.cmTile.view;
+      }
+    }
+    return null;
+  }
+
+  function extractTexSelection(cmEditor) {
+    const filePath = resolveFilePath(null, 'doc');
+    const view = findCodeMirrorView(cmEditor);
+
+    if (view && view.state) {
+      const sel = view.state.selection.main;
+      if (sel.empty) return null;
+      const doc = view.state.doc;
+      const quote = doc.sliceString(sel.from, sel.to);
+      if (!quote.trim()) return null;
+
+      const startLineObj = doc.lineAt(sel.from);
+      const endLineObj = doc.lineAt(sel.to);
+      const startLine = startLineObj.number;
+      const endLine = endLineObj.number;
+
+      const beforeLines = [];
+      for (let ln = Math.max(1, startLine - 2); ln < startLine; ln++) {
+        beforeLines.push(doc.line(ln).text);
+      }
+      const afterLines = [];
+      for (let ln = endLine + 1; ln <= Math.min(doc.lines, endLine + 2); ln++) {
+        afterLines.push(doc.line(ln).text);
+      }
+
+      const coords = view.coordsAtPos(sel.to) || view.coordsAtPos(sel.from);
+      const anchorRect = coords
+        ? { left: coords.left, top: coords.top, right: coords.right, bottom: coords.bottom }
+        : cmEditor.getBoundingClientRect();
+
+      return {
+        filePath,
+        startLine,
+        endLine,
+        quote,
+        contextBefore: beforeLines.join('\n'),
+        contextAfter: afterLines.join('\n'),
+        anchorRect,
+      };
+    }
+
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+    const quote = sel.toString();
+    if (!quote.trim()) return null;
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+
+    const startLineEl =
+      (range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement)?.closest('.cm-line');
+    const endLineEl =
+      (range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement)?.closest('.cm-line');
+
+    let startLine = 1;
+    let endLine = 1;
+    const gutterEls = Array.from(cmEditor.querySelectorAll('.cm-lineNumbers .cm-gutterElement'))
+      .map((g) => ({ num: parseInt(g.textContent.trim(), 10), top: g.getBoundingClientRect().top }))
+      .filter((g) => !Number.isNaN(g.num));
+
+    function nearestLineNum(lineDom) {
+      if (!lineDom || gutterEls.length === 0) return 1;
+      const lt = lineDom.getBoundingClientRect().top;
+      let best = gutterEls[0];
+      let bestDist = Math.abs(lt - best.top);
+      for (const g of gutterEls) {
+        const d = Math.abs(lt - g.top);
+        if (d < bestDist) {
+          best = g;
+          bestDist = d;
+        }
+      }
+      return best.num;
+    }
+
+    if (startLineEl) startLine = nearestLineNum(startLineEl);
+    if (endLineEl) endLine = nearestLineNum(endLineEl);
+    if (endLine < startLine) [startLine, endLine] = [endLine, startLine];
+
+    const contextBefore = startLineEl && startLineEl.previousElementSibling
+      ? startLineEl.previousElementSibling.textContent || ''
+      : '';
+    const contextAfter = endLineEl && endLineEl.nextElementSibling
+      ? endLineEl.nextElementSibling.textContent || ''
+      : '';
+
+    return {
+      filePath,
+      startLine,
+      endLine,
+      quote,
+      contextBefore,
+      contextAfter,
+      anchorRect: rect,
+    };
+  }
+
+  function handleTexSelection(cmEditor) {
+    setTimeout(() => {
+      if (state.isDrawingBox) return;
+      const info = extractTexSelection(cmEditor);
+      if (!info) return;
+      const openTexComposer = () => {
+        openComposer({
+          targetType: 'tex_selection',
+          anchorRect: info.anchorRect,
+          filePath: info.filePath,
+          startLine: info.startLine,
+          endLine: info.endLine,
+          quote: info.quote,
+          contextBefore: info.contextBefore,
+          contextAfter: info.contextAfter,
+        });
+      };
+
+      if (state.composer && state.composerPin.pinned) {
+        hideFloatPill();
+        openTexComposer();
+      } else {
+        showFloatPill(info.anchorRect, openTexComposer);
+      }
+    }, 30);
+  }
+
+  // Global mouseup handler routing PDF text & TeX source selections
+  document.addEventListener('mouseup', (e) => {
+    if (!e.target || !(e.target instanceof Element)) return;
+    if (e.target.closest('#ola-root')) return;
+
+    const sel = window.getSelection();
+    const selNode =
+      sel && sel.rangeCount
+        ? (sel.getRangeAt(0).commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+            ? sel.getRangeAt(0).commonAncestorContainer
+            : sel.getRangeAt(0).commonAncestorContainer.parentElement)
+        : null;
+
+    if (
+      e.target.closest('.pdfViewer') ||
+      (selNode && selNode.closest && selNode.closest('.pdfViewer .textLayer'))
+    ) {
+      handlePdfTextSelection(e);
+      return;
+    }
+
+    const cmEditor =
+      e.target.closest('.cm-editor') ||
+      (selNode && selNode.closest && selNode.closest('.cm-editor'));
+    if (cmEditor) {
+      handleTexSelection(cmEditor);
+      return;
+    }
+
+    setTimeout(() => {
+      const s = window.getSelection();
+      if (!s || s.isCollapsed) hideFloatPill();
+    }, 20);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Lightbox (Crop / Context / Ref Image Viewer)
+  // ---------------------------------------------------------------------------
+  let lightboxEl = null;
+
+  function closeLightbox() {
+    if (lightboxEl && lightboxEl.parentNode) lightboxEl.parentNode.removeChild(lightboxEl);
+    lightboxEl = null;
+  }
+
+  function openLightbox(options) {
+    closeLightbox();
+    let currentMode = options.contextUrl && options.initialUrl === options.contextUrl ? 'context' : 'crop';
+    const imgEl = el('img', { src: options.initialUrl, alt: options.title || 'preview' });
+
+    const toggleWrap = el('div', { className: 'ola-seg' });
+    if (options.cropUrl && options.contextUrl) {
+      const cropBtn = el('button', {
+        type: 'button',
+        className: `ola-seg-btn${currentMode === 'crop' ? ' ola-active' : ''}`,
+        text: '局部特写 (Crop)',
+      });
+      const ctxBtn = el('button', {
+        type: 'button',
+        className: `ola-seg-btn${currentMode === 'context' ? ' ola-active' : ''}`,
+        text: '定位上下文 (Context)',
+      });
+      cropBtn.addEventListener('click', () => {
+        currentMode = 'crop';
+        imgEl.src = options.cropUrl;
+        cropBtn.classList.add('ola-active');
+        ctxBtn.classList.remove('ola-active');
+      });
+      ctxBtn.addEventListener('click', () => {
+        currentMode = 'context';
+        imgEl.src = options.contextUrl;
+        ctxBtn.classList.add('ola-active');
+        cropBtn.classList.remove('ola-active');
+      });
+      toggleWrap.appendChild(cropBtn);
+      toggleWrap.appendChild(ctxBtn);
+    }
+
+    lightboxEl = el(
+      'div',
+      {
+        className: 'ola-lightbox',
+        onClick: (e) => {
+          if (e.target === lightboxEl) closeLightbox();
+        },
+      },
+      el(
+        'div',
+        { className: 'ola-lightbox-card' },
+        el(
+          'div',
+          { className: 'ola-lightbox-bar' },
+          el('strong', { text: options.title || '图片预览' }),
+          options.cropUrl && options.contextUrl ? toggleWrap : null,
+          el(
+            'button',
+            { type: 'button', className: 'ola-icon-btn', onClick: closeLightbox },
+            ICONS.close()
+          )
+        ),
+        el('div', { className: 'ola-lightbox-img-wrap' }, imgEl)
+      )
+    );
+    rootEl.appendChild(lightboxEl);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Card Navigation & Highlight Pulse
+  // ---------------------------------------------------------------------------
+  function clickFileTreeItem(targetPath) {
+    if (!targetPath) return false;
+    const base = targetPath.split('/').pop();
+    const items = document.querySelectorAll('.file-tree li[role="treeitem"]');
+    for (const li of items) {
+      const label = (li.getAttribute('aria-label') || '').trim();
+      if (label === base) {
+        const btn = li.querySelector('.file-tree-entity-button, .entity-name');
+        if (btn) {
+          btn.click();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function flashCommentTarget(comment) {
+    state.flashingCommentId = comment.id;
+    applySpotlightClasses();
+
+    if (comment.target_type === 'pdf_region' || comment.target_type === 'pdf_text') {
+      const pageEl = document.querySelector(`.pdfViewer .page[data-page-number="${comment.page}"]`);
+      if (pageEl) {
+        pageEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        renderPdfPageLayer(pageEl);
+      }
+    } else if (comment.target_type === 'image_file') {
+      if (state.activeImagePath !== comment.file_path) {
+        clickFileTreeItem(comment.file_path);
+      }
+      setTimeout(() => {
+        syncImageOverlay();
+        renderImageOverlayBoxes();
+      }, 250);
+    } else if (comment.target_type === 'tex_selection') {
+      const curPath = resolveFilePath(null, 'doc');
+      if (comment.file_path && curPath !== comment.file_path) {
+        clickFileTreeItem(comment.file_path);
+      }
+      setTimeout(() => {
+        const cmEditor = document.querySelector('.cm-editor');
+        const view = findCodeMirrorView(cmEditor);
+        if (view && view.state && comment.start_line) {
+          const ln = clamp(comment.start_line, 1, view.state.doc.lines);
+          const lineObj = view.state.doc.line(ln);
+          view.dispatch({
+            selection: { anchor: lineObj.from },
+            scrollIntoView: true,
+          });
+          view.focus();
+        }
+      }, 200);
+    }
+
+    setTimeout(() => {
+      if (state.flashingCommentId === comment.id) {
+        state.flashingCommentId = null;
+        renderAllPdfPageLayers();
+        renderImageOverlayBoxes();
+        applySpotlightClasses();
+      }
+    }, 3000);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Floating Launcher Badge & Overlay Drawer (1:1 AGY Minimalist Visual)
+  // ---------------------------------------------------------------------------
+  const launcherCountEl = el('span', { className: 'ola-launcher-count', text: '0' });
+  const launcherBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'ola-launcher',
+      title: '打开 Comments 批注抽屉',
+      dataset: { testid: 'ola-launcher' },
+      onClick: () => {
+        if (state.drawerOpen) closeDrawer();
+        else openDrawer();
+      },
+    },
+    ICONS.comment(),
+    el('span', { text: 'Comments' }),
+    launcherCountEl
+  );
+  rootEl.appendChild(launcherBtn);
+
+  function updateLauncherBadge() {
+    const n = state.counts.open_count || 0;
+    launcherCountEl.textContent = String(n);
+    launcherCountEl.classList.toggle('ola-has-open', n > 0);
+    drawerOpenCountEl.textContent = String(n);
+  }
+
+  const drawerBackdrop = el('div', {
+    className: 'ola-drawer-backdrop',
+    onClick: () => closeDrawer(),
+  });
+  const drawerOpenCountEl = el('span', { className: 'ola-chip ola-chip-blue', text: '0' });
+  const drawerFiltersEl = el('div', { className: 'ola-drawer-filters' });
+  const drawerBodyEl = el('div', { className: 'ola-drawer-body' });
+  const drawerFooterEl = el('div', { className: 'ola-drawer-footer' });
+
+  const drawerEl = el(
+    'aside',
+    {
+      className: 'ola-drawer',
+      'aria-label': 'Comments Drawer',
+      dataset: { testid: 'ola-drawer' },
+    },
+    el(
+      'div',
+      { className: 'ola-drawer-header' },
+      el(
+        'div',
+        { className: 'ola-drawer-title-wrap' },
+        el('h3', { className: 'ola-drawer-title', text: 'Comments' }),
+        drawerOpenCountEl
+      ),
+      el(
+        'div',
+        { className: 'ola-btn-row' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'ola-icon-btn',
+            title: '刷新批注',
+            onClick: () => refreshComments(),
+          },
+          ICONS.refresh()
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'ola-icon-btn',
+            title: '关闭 (Esc)',
+            onClick: () => closeDrawer(),
+          },
+          ICONS.close()
+        )
+      )
+    ),
+    drawerFiltersEl,
+    drawerBodyEl,
+    drawerFooterEl
+  );
+
+  rootEl.appendChild(drawerBackdrop);
+  rootEl.appendChild(drawerEl);
+
+  function renderDrawerFilters() {
+    drawerFiltersEl.textContent = '';
+    if (state.tokenPanelOpen) {
+      drawerFiltersEl.appendChild(
+        el('button', {
+          type: 'button',
+          className: 'ola-btn',
+          text: '← 返回批注列表',
+          onClick: () => {
+            state.tokenPanelOpen = false;
+            state.lastCreatedToken = null;
+            renderDrawer();
+          },
+        })
+      );
+      drawerFiltersEl.appendChild(el('span', { className: 'ola-chip', text: 'CLI Token 管理' }));
+      return;
+    }
+
+    const scopeSeg = el(
+      'div',
+      { className: 'ola-seg' },
+      el('button', {
+        type: 'button',
+        className: `ola-seg-btn${state.filterScope === 'all' ? ' ola-active' : ''}`,
+        text: '全部',
+        onClick: () => {
+          state.filterScope = 'all';
+          renderDrawer();
+        },
+      }),
+      el('button', {
+        type: 'button',
+        className: `ola-seg-btn${state.filterScope === 'current' ? ' ola-active' : ''}`,
+        text: '当前视图',
+        onClick: () => {
+          state.filterScope = 'current';
+          renderDrawer();
+        },
+      })
+    );
+
+    const statusSeg = el(
+      'div',
+      { className: 'ola-seg' },
+      el('button', {
+        type: 'button',
+        className: `ola-seg-btn${state.filterStatus === 'open' ? ' ola-active' : ''}`,
+        text: `Open (${state.counts.open_count || 0})`,
+        onClick: () => {
+          state.filterStatus = 'open';
+          renderDrawer();
+        },
+      }),
+      el('button', {
+        type: 'button',
+        className: `ola-seg-btn${state.filterStatus === 'resolved' ? ' ola-active' : ''}`,
+        text: `Resolved (${state.counts.resolved_count || 0})`,
+        onClick: () => {
+          state.filterStatus = 'resolved';
+          renderDrawer();
+        },
+      })
+    );
+
+    drawerFiltersEl.appendChild(scopeSeg);
+    drawerFiltersEl.appendChild(statusSeg);
+  }
+
+  function commentGroupInfo(c) {
+    if (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') {
+      const p = c.page || 0;
+      return { order: 0, sortKey: String(p).padStart(6, '0'), title: `PDF · 第 ${p} 页` };
+    }
+    if (c.target_type === 'image_file') {
+      const fp = c.file_path || 'image';
+      return { order: 1, sortKey: fp.toLowerCase(), title: `图片 · ${fp}` };
+    }
+    const fp = c.file_path || 'main.tex';
+    return { order: 2, sortKey: fp.toLowerCase(), title: `源码 · ${fp}` };
+  }
+
+  function matchesCurrentView(c) {
+    if (state.activeImageEl && state.activeImagePath) {
+      return c.target_type === 'image_file' && c.file_path === state.activeImagePath;
+    }
+    const activeDoc = resolveFilePath(null, 'doc');
+    if (c.target_type === 'tex_selection') {
+      return c.file_path === activeDoc;
+    }
+    if (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') {
+      return true;
+    }
+    return false;
+  }
+
+  function startInlineEdit(cardEl, textNode, comment) {
+    state.isInlineEditing = true;
+    const editArea = el('textarea', {
+      className: 'ola-textarea',
+      style: { minHeight: '60px', marginTop: '4px' },
+    });
+    editArea.value = comment.comment;
+
+    let composing = false;
+    editArea.addEventListener('compositionstart', () => {
+      composing = true;
+    });
+    editArea.addEventListener('compositionend', () => {
+      setTimeout(() => {
+        composing = false;
+      }, 20);
+    });
+
+    const cancelEdit = () => {
+      state.isInlineEditing = false;
+      renderDrawerBody();
+    };
+
+    const saveEdit = async () => {
+      const next = editArea.value.trim();
+      if (!next) return;
+      try {
+        const res = await apiJson(`/projects/${projectId}/comments/${comment.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ comment: next }),
+        });
+        state.isInlineEditing = false;
+        if (res && res.comment) upsertLocalComment(res.comment);
+        showToast(`已更新 ${comment.short_id}`);
+      } catch (err) {
+        showToast(`更新失败：${err.message}`);
+      }
+    };
+
+    editArea.addEventListener('keydown', (e) => {
+      if (e.isComposing || composing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelEdit();
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || !e.shiftKey)) {
+        e.preventDefault();
+        saveEdit();
+      }
+    });
+
+    const editorBox = el(
+      'div',
+      {
+        onClick: (e) => e.stopPropagation(),
+      },
+      editArea,
+      el(
+        'div',
+        { className: 'ola-btn-row', style: { marginTop: '6px', justifyContent: 'flex-end' } },
+        el('button', {
+          type: 'button',
+          className: 'ola-btn',
+          text: '取消',
+          onClick: cancelEdit,
+        }),
+        el('button', {
+          type: 'button',
+          className: 'ola-btn ola-btn-primary',
+          text: '保存',
+          onClick: saveEdit,
+        })
+      )
+    );
+    textNode.replaceWith(editorBox);
+    editArea.focus();
+  }
+
+  function renderCommentCard(c) {
+    const stale = (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') && isStalePdfComment(c);
+
+    const metaChips = [el('span', { className: 'ola-card-id', text: c.short_id })];
+    if (c.target_type === 'pdf_text' && c.synctex_file) {
+      metaChips.push(
+        el('span', {
+          className: 'ola-chip ola-chip-blue',
+          text: `${c.synctex_file}${c.synctex_line ? `:L${c.synctex_line}` : ''}`,
+        })
+      );
+    } else if (c.target_type === 'tex_selection' && c.start_line) {
+      metaChips.push(
+        el('span', {
+          className: 'ola-chip',
+          text: `L${c.start_line}${c.end_line && c.end_line !== c.start_line ? `-L${c.end_line}` : ''}`,
+        })
+      );
+    }
+    if (stale) {
+      metaChips.push(el('span', { className: 'ola-chip ola-chip-warn', text: '较早编译版本' }));
+    }
+
+    const textNode = el('div', { className: 'ola-card-text', text: c.comment });
+
+    const editBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-icon-btn',
+        title: '编辑',
+        onClick: (e) => {
+          e.stopPropagation();
+          if (c._optimistic) return;
+          startInlineEdit(cardEl, textNode, c);
+        },
+      },
+      ICONS.edit()
+    );
+
+    const resolveBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-icon-btn ola-success',
+        title: c.status === 'open' ? '标为已解决' : '重新打开',
+        onClick: async (e) => {
+          e.stopPropagation();
+          if (c._optimistic) return;
+          try {
+            const ep = c.status === 'open' ? 'resolve' : 'reopen';
+            const res = await apiJson(`/projects/${projectId}/comments/${c.id}/${ep}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({}),
+            });
+            if (res && res.comment) upsertLocalComment(res.comment);
+            showToast(c.status === 'open' ? `已解决 ${c.short_id}` : `已重新打开 ${c.short_id}`);
+          } catch (err) {
+            showToast(`操作失败：${err.message}`);
+          }
+        },
+      },
+      c.status === 'open' ? ICONS.check() : ICONS.reopen()
+    );
+
+    const deleteBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ola-icon-btn ola-danger',
+        title: '删除',
+        onClick: async (e) => {
+          e.stopPropagation();
+          if (c._optimistic) return;
+          try {
+            await apiJson(`/projects/${projectId}/comments/${c.id}`, { method: 'DELETE' });
+            removeLocalComment(c.id);
+            showToast(`已删除 ${c.short_id}`, {
+              duration: 5000,
+              undoAction: async () => {
+                try {
+                  const restored = await apiJson(`/projects/${projectId}/comments/${c.id}/restore`, {
+                    method: 'POST',
+                  });
+                  if (restored && restored.comment) upsertLocalComment(restored.comment);
+                  showToast(`已撤销删除 ${c.short_id}`);
+                } catch (err) {
+                  showToast(`撤销失败：${err.message}`);
+                }
+              },
+            });
+          } catch (err) {
+            showToast(`删除失败：${err.message}`);
+          }
+        },
+      },
+      ICONS.trash()
+    );
+
+    let bodyPreview = null;
+    if ((c.target_type === 'pdf_region' || c.target_type === 'image_file') && c.crop_url) {
+      bodyPreview = el(
+        'div',
+        {
+          className: 'ola-card-crop',
+          title: '点击查看大图与定位上下文',
+          onClick: (e) => {
+            e.stopPropagation();
+            openLightbox({
+              title: `[${c.short_id}] ${c.target_type === 'pdf_region' ? `PDF 第 ${c.page} 页` : c.file_path}`,
+              initialUrl: c.crop_url,
+              cropUrl: c.crop_url,
+              contextUrl: c.context_url,
+            });
+          },
+        },
+        el('img', { src: c.crop_url, alt: `${c.short_id} crop`, loading: 'lazy' })
+      );
+    } else if (c.quote) {
+      bodyPreview = el('div', {
+        className: `ola-card-quote${c.target_type === 'tex_selection' ? ' ola-code' : ''}`,
+        text: c.quote,
+      });
+    }
+
+    let refsNode = null;
+    if (Array.isArray(c.ref_images) && c.ref_images.length > 0) {
+      refsNode = el(
+        'div',
+        { className: 'ola-card-refs' },
+        ...c.ref_images.map((rf, idx) =>
+          el('img', {
+            src: rf.url,
+            alt: `ref ${idx + 1}`,
+            title: '点击查看参考图',
+            loading: 'lazy',
+            onClick: (e) => {
+              e.stopPropagation();
+              openLightbox({ title: `[${c.short_id}] 参考截图 #${idx + 1}`, initialUrl: rf.url });
+            },
+          })
+        )
+      );
+    }
+
+    const resolutionNode =
+      c.status === 'resolved' && c.resolution_note
+        ? el('div', { className: 'ola-card-resolution', text: `已解决备注：${c.resolution_note}` })
+        : null;
+
+    const cardEl = el(
+      'div',
+      {
+        className: `ola-card${c.status === 'resolved' ? ' ola-resolved' : ''}`,
+        dataset: { commentId: c.id, shortId: c.short_id },
+        onMouseEnter: () => setSpotlight(c.id),
+        onMouseLeave: () => {
+          if (state.spotlightCommentId === c.id) setSpotlight(null);
+        },
+        onClick: () => flashCommentTarget(c),
+      },
+      el(
+        'div',
+        { className: 'ola-card-top' },
+        el('div', { className: 'ola-card-meta' }, ...metaChips),
+        el('div', { className: 'ola-card-actions' }, editBtn, resolveBtn, deleteBtn)
+      ),
+      bodyPreview,
+      textNode,
+      refsNode,
+      resolutionNode,
+      el(
+        'div',
+        { className: 'ola-card-foot' },
+        el('span', { text: (c.author && c.author.name) || '' }),
+        el('span', { text: formatRelTime(c.created_at) })
+      )
+    );
+
+    return cardEl;
+  }
+
+  function renderDrawerBody() {
+    drawerBodyEl.textContent = '';
+    if (state.tokenPanelOpen) {
+      renderTokenPanel();
+      return;
+    }
+
+    const filtered = state.comments.filter((c) => {
+      if (c.status !== state.filterStatus) return false;
+      if (state.filterScope === 'current' && !matchesCurrentView(c)) return false;
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      drawerBodyEl.appendChild(
+        el(
+          'div',
+          { className: 'ola-empty-state' },
+          el('div', {
+            text:
+              state.filterStatus === 'open'
+                ? '当前没有未解决的批注。'
+                : '暂无已解决的历史批注。',
+          }),
+          el('div', {
+            style: { marginTop: '6px' },
+            text: 'PDF 图片/空白区可直接拖拽画框，文字上直接划词，跨文字框选可点「框选批注」(或按 B)；图片文件直接画框，.tex 源码直接选中。',
+          })
+        )
+      );
+      return;
+    }
+
+    const groupsMap = new Map();
+    for (const c of filtered) {
+      const g = commentGroupInfo(c);
+      const mapKey = `${g.order}:${g.sortKey}`;
+      if (!groupsMap.has(mapKey)) groupsMap.set(mapKey, { ...g, items: [] });
+      groupsMap.get(mapKey).items.push(c);
+    }
+
+    const sortedGroups = Array.from(groupsMap.values()).sort((a, b) =>
+      a.order !== b.order ? a.order - b.order : a.sortKey.localeCompare(b.sortKey)
+    );
+
+    for (const grp of sortedGroups) {
+      const grpEl = el(
+        'div',
+        { className: 'ola-group' },
+        el(
+          'div',
+          { className: 'ola-group-title' },
+          el('span', { text: grp.title }),
+          el('span', { text: String(grp.items.length) })
+        ),
+        ...grp.items.map((c) => renderCommentCard(c))
+      );
+      drawerBodyEl.appendChild(grpEl);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // CLI Token Settings View inside Drawer
+  // ---------------------------------------------------------------------------
+  async function loadTokens() {
+    try {
+      const data = await apiJson('/tokens');
+      state.tokens = data.tokens || [];
+      if (state.drawerOpen && state.tokenPanelOpen) renderTokenPanel();
+    } catch (err) {
+      showToast(`加载 Token 失败：${err.message}`);
+    }
+  }
+
+  function renderTokenPanel() {
+    drawerBodyEl.textContent = '';
+
+    const nameInput = el('input', {
+      type: 'text',
+      className: 'ola-input',
+      value: `Local AGY (${state.projectName.slice(0, 24)})`,
+      placeholder: 'Token 备注名称',
+    });
+
+    let scopeChoice = 'all';
+    const scopeSel = el(
+      'select',
+      {
+        className: 'ola-input',
+        onChange: (e) => {
+          scopeChoice = e.target.value;
+        },
+      },
+      el('option', { value: 'all', text: '我可访问的全部项目（推荐）' }),
+      el('option', { value: 'current', text: `仅当前项目（${state.projectName}）` })
+    );
+
+    const createBtn = el('button', {
+      type: 'button',
+      className: 'ola-btn ola-btn-primary',
+      text: '一键生成 CLI Token',
+      onClick: async () => {
+        createBtn.disabled = true;
+        try {
+          const body = {
+            name: nameInput.value.trim() || 'CLI Token',
+            current_project_id: projectId,
+            current_project_name: state.projectName,
+          };
+          if (scopeChoice === 'current') body.project_ids = [projectId];
+          const res = await apiJson('/tokens', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          state.lastCreatedToken = res.token;
+          await loadTokens();
+          showToast('CLI Token 已生成，请立即复制保存');
+        } catch (err) {
+          showToast(`生成失败：${err.message}`);
+        } finally {
+          createBtn.disabled = false;
+        }
+      },
+    });
+
+    const panel = el(
+      'div',
+      { className: 'ola-token-panel' },
+      el(
+        'div',
+        { className: 'ola-token-box' },
+        el('strong', { text: '生成个人 CLI Token' }),
+        el('div', {
+          style: { fontSize: '11.5px', color: 'var(--ola-text-muted)' },
+          text: '后端仅保存加盐哈希；生成后仅完整展示一次，可随时吊销。',
+        }),
+        nameInput,
+        scopeSel,
+        createBtn
+      )
+    );
+
+    if (state.lastCreatedToken) {
+      const tok = state.lastCreatedToken.token;
+      const initCmd = `ol-comments init --url ${window.location.origin} --token ${tok} --project ${projectId} --out ../ol-comments-inbox`;
+      panel.appendChild(
+        el(
+          'div',
+          { className: 'ola-token-box', style: { borderColor: '#93c5fd', background: '#eff6ff' } },
+          el('strong', { text: '新 Token（仅显示一次）' }),
+          el('div', { className: 'ola-code-block', text: tok }),
+          el('div', { style: { fontSize: '11.5px', color: '#1e40af' }, text: '一键初始化命令：' }),
+          el('div', { className: 'ola-code-block', text: initCmd }),
+          el(
+            'div',
+            { className: 'ola-btn-row' },
+            el('button', {
+              type: 'button',
+              className: 'ola-btn ola-btn-primary',
+              text: '复制初始化命令',
+              onClick: () => copyText(initCmd, '已复制 ol-comments init 命令'),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'ola-btn',
+              text: '仅复制 Token',
+              onClick: () => copyText(tok, '已复制 Token'),
+            })
+          )
+        )
+      );
+    }
+
+    const listWrap = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } });
+    listWrap.appendChild(el('strong', { text: `已生效 Token (${state.tokens.length})` }));
+
+    if (state.tokens.length === 0) {
+      listWrap.appendChild(
+        el('div', {
+          style: { fontSize: '12px', color: 'var(--ola-text-muted)' },
+          text: '尚未创建 CLI Token。',
+        })
+      );
+    } else {
+      for (const t of state.tokens) {
+        listWrap.appendChild(
+          el(
+            'div',
+            { className: 'ola-token-item' },
+            el(
+              'div',
+              { style: { minWidth: 0 } },
+              el('div', { style: { fontWeight: 600, fontSize: '12.5px' }, text: t.name }),
+              el('div', {
+                style: { fontFamily: 'var(--ola-mono)', fontSize: '11px', color: 'var(--ola-text-muted)' },
+                text: `${t.token_prefix} · ${t.allowed_project_ids.length} 项目`,
+              })
+            ),
+            el('button', {
+              type: 'button',
+              className: 'ola-btn ola-btn-danger',
+              text: '吊销',
+              onClick: async () => {
+                try {
+                  await apiJson(`/tokens/${t.id}`, { method: 'DELETE' });
+                  await loadTokens();
+                  showToast(`已吊销 Token：${t.name}`);
+                } catch (err) {
+                  showToast(`吊销失败：${err.message}`);
+                }
+              },
+            })
+          )
+        );
+      }
+    }
+
+    panel.appendChild(listWrap);
+    drawerBodyEl.appendChild(panel);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawer Footer Actions
+  // ---------------------------------------------------------------------------
+  async function copyText(text, successMsg) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg || '已复制到剪贴板');
+    } catch (_) {
+      const ta = el('textarea', {
+        style: { position: 'fixed', opacity: '0', pointerEvents: 'none' },
+      });
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      showToast(successMsg || '已复制到剪贴板');
+    }
+  }
+
+  function buildAiPrompt() {
+    const openComments = state.comments.filter((c) => c.status === 'open');
+    const summaryLines = openComments.slice(0, 20).map((c) => {
+      const loc =
+        c.target_type === 'pdf_region' || c.target_type === 'pdf_text'
+          ? `PDF p.${c.page}${c.synctex_file ? ` (${c.synctex_file}:${c.synctex_line || ''})` : ''}`
+          : c.target_type === 'image_file'
+            ? c.file_path
+            : `${c.file_path} L${c.start_line}-${c.end_line}`;
+      return `- [${c.short_id}] (${loc}): ${c.comment.replace(/\s+/g, ' ').slice(0, 120)}`;
+    });
+    return [
+      `请运行 \`ol-comments pull\` 拉取 Overleaf 项目「${state.projectName}」当前 ${openComments.length} 条未解决批注（包含 inbox.md 以及 crops / context / refs 图片）。`,
+      '请先通读 inbox.md 并查看对应的局部裁剪图与定位上下文图，按批注修改本地 LaTeX 源码/图片并确认无误后，再运行 `ol-comments resolve --all --note "已修改并同步"` 回写状态。',
+      summaryLines.length ? '\n当前批注概览：\n' + summaryLines.join('\n') : '',
+    ].join('\n');
+  }
+
+  function renderDrawerFooter() {
+    drawerFooterEl.textContent = '';
+    if (state.tokenPanelOpen) {
+      drawerFooterEl.style.display = 'none';
+      return;
+    }
+    drawerFooterEl.style.display = 'grid';
+
+    drawerFooterEl.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ola-btn ola-btn-primary',
+          onClick: () => copyText(buildAiPrompt(), '已复制给 AI 的处理指令'),
+        },
+        ICONS.copy(),
+        el('span', { text: '复制给 AI 指令' })
+      )
+    );
+
+    drawerFooterEl.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ola-btn',
+          onClick: () => {
+            window.location.href = `${API_BASE}/projects/${projectId}/export.zip?status=${state.filterStatus}`;
+          },
+        },
+        ICONS.download(),
+        el('span', { text: '下载批注包 (.zip)' })
+      )
+    );
+
+    drawerFooterEl.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ola-btn',
+          dataset: { testid: 'ola-token-settings-btn' },
+          onClick: () => {
+            state.tokenPanelOpen = true;
+            renderDrawer();
+            loadTokens();
+          },
+        },
+        ICONS.key(),
+        el('span', { text: 'CLI Token 设置' })
+      )
+    );
+
+    drawerFooterEl.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ola-btn',
+          onClick: async () => {
+            if ((state.counts.open_count || 0) === 0) {
+              showToast('当前没有未解决批注');
+              return;
+            }
+            try {
+              const res = await apiJson(`/projects/${projectId}/comments/resolve-batch`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ all: true, resolution_note: 'Batch resolved in web UI' }),
+              });
+              for (const updated of res.comments || []) {
+                upsertLocalComment(updated);
+              }
+              showToast(`已将 ${res.resolved_count} 条批注标为已解决`);
+            } catch (err) {
+              showToast(`操作失败：${err.message}`);
+            }
+          },
+        },
+        ICONS.check(),
+        el('span', { text: '全部标为已解决' })
+      )
+    );
+  }
+
+  function renderDrawer() {
+    renderDrawerFilters();
+    renderDrawerBody();
+    renderDrawerFooter();
+  }
+
+  function openDrawer(focusCommentId) {
+    state.drawerOpen = true;
+    state.tokenPanelOpen = false;
+    drawerBackdrop.classList.add('ola-open');
+    drawerEl.classList.add('ola-open');
+    renderDrawer();
+    if (focusCommentId) {
+      setTimeout(() => {
+        const card = drawerBodyEl.querySelector(`.ola-card[data-comment-id="${focusCommentId}"]`);
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    }
+  }
+
+  function closeDrawer() {
+    state.drawerOpen = false;
+    state.tokenPanelOpen = false;
+    state.lastCreatedToken = null;
+    state.isInlineEditing = false;
+    setSpotlight(null);
+    drawerBackdrop.classList.remove('ola-open');
+    drawerEl.classList.remove('ola-open');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Keyboard Shortcuts (Single-key B for Forced Box Mode, Esc to Cancel/Close)
+  // ---------------------------------------------------------------------------
+  document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+
+    if (e.key === 'Escape') {
+      if (lightboxEl) {
+        closeLightbox();
+        return;
+      }
+      if (state.composer) {
+        closeComposer(false);
+        return;
+      }
+      if (state.draft) {
+        clearDraft();
+        return;
+      }
+      if (state.boxMode) {
+        setBoxMode(false);
+        return;
+      }
+      if (state.drawerOpen) {
+        closeDrawer();
+        return;
+      }
+      hideFloatPill();
+      return;
+    }
+
+    if (
+      (e.key === 'b' || e.key === 'B') &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !isEditableTarget(e.target)
+    ) {
+      const pdfViewerPresent = Boolean(document.querySelector('.pdf-viewer .pdfViewer, .pdfjs-viewer-outer'));
+      if (pdfViewerPresent) {
+        e.preventDefault();
+        setBoxMode(!state.boxMode);
+      }
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // MutationObserver + Resize/Scroll Sync (Self-healing across Overleaf React IDE)
+  // ---------------------------------------------------------------------------
+  let scheduledSync = false;
+
+  function scheduleSync() {
+    if (scheduledSync) return;
+    scheduledSync = true;
+    requestAnimationFrame(() => {
+      scheduledSync = false;
+      scanExistingBuildFingerprint();
+      ensurePdfToolbarButton();
+      renderAllPdfPageLayers();
+      syncImageOverlay();
+      updateBoxBannerPosition();
+      clampActiveComposerToViewport();
+      layoutAllVisibleTags();
+    });
+  }
+
+  const mo = new MutationObserver((mutations) => {
+    const hasExternal = mutations.some((m) => {
+      const t = m.target;
+      if (!(t instanceof Element)) return false;
+      return !t.closest('#ola-root') && !t.closest('.ola-page-layer');
+    });
+    if (hasExternal) scheduleSync();
+  });
+  mo.observe(document.body, { childList: true, subtree: true });
+
+  window.addEventListener('resize', scheduleSync, { passive: true });
+  document.addEventListener('scroll', scheduleSync, { capture: true, passive: true });
+
+  // Initial Bootstrap + Multi-user Near-Real-Time Sync (5s ETag/304 while visible + focus/visibilitychange)
+  scanExistingBuildFingerprint();
+  ensurePdfToolbarButton();
+  updateBoxBannerPosition();
+  refreshEntities();
+  refreshComments();
+  setInterval(scanExistingBuildFingerprint, 2500);
+  setInterval(() => refreshComments({ silent: true }), 5000);
+  window.addEventListener('focus', () => refreshComments({ silent: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      refreshComments({ silent: true });
+    }
+  });
+
+  // Clean debug/automation handle
+  window.__overleafAnnotator = {
+    getState: () => ({
+      projectId: state.projectId,
+      projectName: state.projectName,
+      boxMode: state.boxMode,
+      drawerOpen: state.drawerOpen,
+      currentBuildFingerprint: state.currentBuildFingerprint,
+      compileMeta: { ...state.compileMeta },
+      counts: { ...state.counts },
+      commentCount: state.comments.length,
+      activeImagePath: state.activeImagePath,
+      pendingUploadCount: state.pendingUploads.size,
+      composerPin: { ...state.composerPin },
+      composerOpen: Boolean(state.composer && state.composer.el && state.composer.el.isConnected),
+      composerIdle: Boolean(state.composer && state.composer.isIdle),
+      spotlightCommentId: state.spotlightCommentId,
+      commentsEtag: state.commentsEtag,
+      commentsRevision: state.commentsRevision,
+    }),
+    waitForPending: () => Promise.all(Array.from(state.pendingUploads)),
+    refreshComments,
+    pollNow: () => refreshComments({ silent: true }),
+    setBoxMode,
+    openDrawer,
+    closeDrawer,
+    setBuildFingerprintForTest: (fp) => updateCompileMeta({ buildId: fp }),
+  };
+})();
