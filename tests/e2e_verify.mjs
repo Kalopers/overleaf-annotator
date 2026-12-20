@@ -1,0 +1,1148 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { chromium } from 'playwright-core';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, '..');
+
+const BASE_URL = (process.env.OVERLEAF_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+const REVIEWER_EMAIL = process.env.REVIEWER_EMAIL || 'reviewer@example.test';
+const REVIEWER_PASS = process.env.REVIEWER_PASS || 'ChangeMeReviewer123!';
+const OUTSIDER_EMAIL = process.env.OUTSIDER_EMAIL || 'outsider@example.test';
+const OUTSIDER_PASS = process.env.OUTSIDER_PASS || 'ChangeMeOutsider123!';
+const DEMO_PROJECT_NAME = process.env.DEMO_PROJECT_NAME || 'Visual-Grounded Review Demo';
+
+const DEMO_ZIP = path.join(TESTS_DIR, 'demo_paper.zip');
+const CLI_BIN = path.join(REPO_ROOT, 'cli', 'ol-comments');
+const OLS_CLI_BIN = path.join(REPO_ROOT, 'cli', 'ols-comments');
+
+function resolveChromiumPath() {
+  if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
+  for (const candidate of ['/snap/bin/chromium', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome']) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function log(msg) {
+  console.log(`[E2E] ${msg}`);
+}
+
+async function login(page, email, password) {
+  await page.goto(`${BASE_URL}/login`, { waitUntil: 'networkidle' });
+  if (page.url().includes('/project')) {
+    log(`Already logged in as ${email}`);
+    return;
+  }
+  await page.locator('input[name="email"], input[type="email"]').first().fill(email);
+  await page.locator('input[name="password"], input[type="password"]').first().fill(password);
+  await page.locator('button[type="submit"]').first().click();
+  await page.waitForURL(/\/project/, { timeout: 20000 });
+  log(`Logged in as ${email} -> ${page.url()}`);
+}
+
+async function ensureDemoProject(page) {
+  const existing = await page.evaluate(async () => {
+    const r = await fetch('/user/projects', { headers: { Accept: 'application/json' } });
+    return r.json();
+  });
+  const found = (existing.projects || []).find(
+    (p) =>
+      p.name === DEMO_PROJECT_NAME ||
+      (p.name || '').startsWith('Visual-Grounded Review Workflows')
+  );
+  if (found) {
+    if (found.name !== DEMO_PROJECT_NAME) {
+      await page.goto(`${BASE_URL}/project`, { waitUntil: 'networkidle' });
+      await page.evaluate(
+        async ({ projectId, newName }) => {
+          const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+          await fetch(`/project/${projectId}/rename`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Csrf-Token': csrf },
+            body: JSON.stringify({ newProjectName: newName }),
+          });
+        },
+        { projectId: found._id, newName: DEMO_PROJECT_NAME }
+      );
+    }
+    log(`Found existing demo project: ${found._id}`);
+    return found._id;
+  }
+
+  if (!fs.existsSync(DEMO_ZIP)) {
+    log('Generating demo_paper.zip via make_demo_project.py...');
+    execFileSync('python3', [path.join(TESTS_DIR, 'make_demo_project.py')], { stdio: 'inherit' });
+  }
+  log('Uploading demo_paper.zip as new Overleaf project...');
+  await page.goto(`${BASE_URL}/project`, { waitUntil: 'networkidle' });
+
+  const zipB64 = fs.readFileSync(DEMO_ZIP).toString('base64');
+  const uploadRes = await page.evaluate(
+    async ({ b64, projectName }) => {
+      const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+      const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const blob = new Blob([bin], { type: 'application/zip' });
+      const fd = new FormData();
+      fd.append('name', `${projectName}.zip`);
+      fd.append('type', 'application/zip');
+      fd.append('qqfile', blob, `${projectName}.zip`);
+      const resp = await fetch('/project/new/upload', {
+        method: 'POST',
+        headers: { 'X-Csrf-Token': csrf },
+        body: fd,
+      });
+      return { status: resp.status, body: await resp.json() };
+    },
+    { b64: zipB64, projectName: DEMO_PROJECT_NAME }
+  );
+
+  assert.equal(uploadRes.status, 200, `Upload failed: ${JSON.stringify(uploadRes)}`);
+  const pid = uploadRes.body.project_id;
+  log(`Uploaded demo project: ${pid}`);
+  return pid;
+}
+
+async function run() {
+  const browser = await chromium.launch({
+    executablePath: resolveChromiumPath(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+  });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+
+  try {
+    // -----------------------------------------------------------------------
+    // 1. Login as Reviewer, Open Project (1x DPR context for realistic desktop + 65% zoom test!)
+    // -----------------------------------------------------------------------
+    const reviewerCtx = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      deviceScaleFactor: 1,
+    });
+    const page = await reviewerCtx.newPage();
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
+
+    await login(page, REVIEWER_EMAIL, REVIEWER_PASS);
+    const projectId = await ensureDemoProject(page);
+
+    // Track GET /comments calls & POST /comments latencies!
+    let getCommentsCallsDuringSubmit = 0;
+    let trackingSubmitGets = false;
+    const postTimings = [];
+
+    page.on('request', (req) => {
+      if (
+        trackingSubmitGets &&
+        req.method() === 'GET' &&
+        req.url().includes(`/_annotator/api/projects/${projectId}/comments`)
+      ) {
+        getCommentsCallsDuringSubmit += 1;
+      }
+    });
+    page.on('response', async (res) => {
+      if (
+        res.request().method() === 'POST' &&
+        res.url().endsWith(`/_annotator/api/projects/${projectId}/comments`)
+      ) {
+        const timing = res.request().timing();
+        const totalMs =
+          timing && timing.responseEnd > 0
+            ? Math.round(timing.responseEnd - Math.max(0, timing.requestStart))
+            : null;
+        postTimings.push({ status: res.status(), totalMs });
+      }
+    });
+
+    await page.addInitScript(() => {
+      window.__cspViolations = [];
+      document.addEventListener('securitypolicyviolation', (e) => {
+        window.__cspViolations.push({
+          violatedDirective: e.violatedDirective,
+          blockedURI: e.blockedURI,
+        });
+      });
+    });
+
+    log(`Opening project IDE: ${BASE_URL}/project/${projectId}`);
+    await page.goto(`${BASE_URL}/project/${projectId}`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      localStorage.removeItem('ola:boxMode:v1');
+      sessionStorage.removeItem('ola:composerPin:v1');
+    });
+
+    await page.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
+    await page.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 60000 });
+    await page.waitForSelector('.pdfViewer .page[data-page-number="1"] .textLayer span', { timeout: 30000 });
+    await page.waitForSelector('[data-testid="ola-pdf-box-btn"]', { timeout: 15000 });
+    await page.waitForTimeout(1500);
+
+    const initCheck = await page.evaluate(() => {
+      const script = document.querySelector('script[src="/_annotator/static/overlay.js"]');
+      const pages = document.querySelectorAll('.pdfViewer .page[data-page-number]');
+      const canvas1 = document.querySelector('.pdfViewer .page[data-page-number="1"] canvas');
+      return {
+        scriptLoaded: Boolean(script),
+        hasNonceAttr: script ? script.hasAttribute('nonce') : false,
+        pageCount: pages.length,
+        canvas1Size: canvas1 ? { w: canvas1.width, h: canvas1.height, cssW: Math.round(canvas1.getBoundingClientRect().width) } : null,
+        annotatorState: window.__overleafAnnotator?.getState(),
+        csp: window.__cspViolations || [],
+      };
+    });
+    log(`Init check (1x DPR): ${JSON.stringify(initCheck)}`);
+    assert(initCheck.scriptLoaded && initCheck.hasNonceAttr, 'overlay.js nonce check failed');
+    assert(initCheck.pageCount >= 2, `Expected >=2 pages, got ${initCheck.pageCount}`);
+    assert.equal(initCheck.csp.length, 0, `CSP violations: ${JSON.stringify(initCheck.csp)}`);
+
+    // Clean leftover comments
+    const existingComments = await page.evaluate(async (pid) => {
+      const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=all`);
+      return r.json();
+    }, projectId);
+    for (const c of existingComments.comments || []) {
+      await page.evaluate(
+        async ({ pid, cid }) => {
+          await fetch(`/_annotator/api/projects/${pid}/comments/${cid}`, { method: 'DELETE' });
+        },
+        { pid: projectId, cid: c.id }
+      );
+    }
+    await page.evaluate(() => window.__overleafAnnotator.refreshComments());
+    await page.waitForTimeout(300);
+
+    // -----------------------------------------------------------------------
+    // 2. Test Smart Non-Text PDF Drag (NO button click!) + Low-Zoom 65% HD 260 DPI Upgrade + 1280x1707 Ref Image + Optimistic UI!
+    // -----------------------------------------------------------------------
+    log('Zooming PDF to ~65% to verify low-zoom HD 260 DPI crop upgrade + Smart Non-Text Drag...');
+    // Zoom out via Overleaf's zoom-out button until page CSS width is around 420-520px (~65-75%)
+    const zoomOutBtn = page.locator('.pdfjs-zoom-controls button[aria-label*="Zoom out"], .pdfjs-zoom-controls button[title*="Zoom out"]').first();
+    for (let i = 0; i < 3; i++) {
+      if (await zoomOutBtn.isVisible().catch(() => false)) {
+        await zoomOutBtn.click();
+        await page.waitForTimeout(250);
+      }
+    }
+    const lowZoomCanvas = await page.evaluate(() => {
+      const c = document.querySelector('.pdfViewer .page[data-page-number="1"] canvas');
+      return c ? { w: c.width, h: c.height, cssW: Math.round(c.getBoundingClientRect().width) } : null;
+    });
+    log(`Low-zoom canvas dimensions: ${JSON.stringify(lowZoomCanvas)}`);
+
+    // Ensure boxMode is OFF!
+    let st = await page.evaluate(() => window.__overleafAnnotator.getState());
+    assert.equal(st.boxMode, false, 'boxMode should be OFF before smart non-text drag test');
+
+    // Find a guaranteed non-text point inside Figure 1 area on Page 1 (no .textLayer span covering it!)
+    const figBoxCoords = await page.evaluate(() => {
+      const pageEl = document.querySelector('.pdfViewer .page[data-page-number="1"]');
+      const r = pageEl.getBoundingClientRect();
+      const spans = Array.from(pageEl.querySelectorAll('.textLayer span'))
+        .filter((s) => (s.textContent || '').trim().length > 0)
+        .map((s) => s.getBoundingClientRect());
+      const hitsText = (x, y) =>
+        spans.some((sr) => x >= sr.left - 3 && x <= sr.right + 3 && y >= sr.top - 3 && y <= sr.bottom + 3);
+
+      // Search around Figure 1 center (y = 0.52..0.78) for a clean non-text starting point
+      let startX = r.left + r.width * 0.14;
+      let startY = r.top + r.height * 0.56;
+      for (let fy = 0.54; fy <= 0.75; fy += 0.03) {
+        const tx = r.left + r.width * 0.14;
+        const ty = r.top + r.height * fy;
+        if (!hitsText(tx, ty)) {
+          startX = tx;
+          startY = ty;
+          break;
+        }
+      }
+      return {
+        startX,
+        startY,
+        endX: r.left + r.width * 0.86,
+        endY: Math.min(r.bottom - 20, startY + r.height * 0.22),
+        startedOnText: hitsText(startX, startY),
+      };
+    });
+    log(`Smart drag coordinates (boxMode=false): ${JSON.stringify(figBoxCoords)}`);
+    assert.equal(figBoxCoords.startedOnText, false, 'Expected non-text starting point on Figure 1');
+
+    // Drag directly WITHOUT clicking toolbar button!
+    await page.mouse.move(figBoxCoords.startX, figBoxCoords.startY);
+    await page.mouse.down();
+    await page.mouse.move(figBoxCoords.endX, figBoxCoords.endY, { steps: 10 });
+    await page.mouse.up();
+
+    await page.waitForSelector('[data-testid="ola-composer"]', { timeout: 5000 });
+    log('Smart non-text PDF drag automatically opened box composer without clicking toolbar button!');
+
+    // Verify preview uses blob: ObjectURL (not slow data: URL)
+    const previewSrc = await page.locator('.ola-composer-crop-wrap img').getAttribute('src');
+    assert(previewSrc && previewSrc.startsWith('blob:'), `Expected blob: ObjectURL preview, got ${previewSrc?.slice(0, 30)}`);
+
+    // Test Chinese IME composition guard
+    const ta = page.locator('[data-testid="ola-composer-textarea"]');
+    await ta.fill('测试拼音');
+    await ta.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      el.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true })
+      );
+    });
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('[data-testid="ola-composer"]').count(), 1, 'IME Enter must not submit');
+    await ta.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+    await page.waitForTimeout(40);
+
+    // Paste a real 1280x1707 reference image via Ctrl+V!
+    await ta.evaluate(async (el) => {
+      const c = document.createElement('canvas');
+      c.width = 1280;
+      c.height = 1707;
+      const ctx = c.getContext('2d');
+      const grad = ctx.createLinearGradient(0, 0, 1280, 1707);
+      grad.addColorStop(0, '#0ea5e9');
+      grad.addColorStop(0.5, '#6366f1');
+      grad.addColorStop(1, '#10b981');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 1280, 1707);
+      ctx.fillStyle = '#ffffff';
+      for (let i = 0; i < 40; i++) {
+        ctx.fillRect((i * 97) % 1100, (i * 131) % 1500, 140, 90);
+      }
+      const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
+      const file = new File([blob], 'photo-1280x1707.png', { type: 'image/png' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForSelector('.ola-ref-thumb img', { timeout: 3000 });
+    await page.waitForTimeout(250); // simulate normal typing pause while ref compresses & context builds in idle!
+
+    await ta.fill('低缩放 65% 下直接圈图 + 1280x1707 参考图测试：请调大 Figure 1 字体并增加箭头留白');
+
+    // Enable Optimistic UI check: ZERO extra GET /comments allowed on submit!
+    getCommentsCallsDuringSubmit = 0;
+    trackingSubmitGets = true;
+    const uiSubmitStart = Date.now();
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('[data-testid="ola-composer"]', { state: 'detached', timeout: 3000 });
+    const uiCloseMs = Date.now() - uiSubmitStart;
+    log(`Optimistic UI composer close time: ${uiCloseMs}ms`);
+    assert(uiCloseMs < 150, `Expected near-instant optimistic UI close (<150ms), took ${uiCloseMs}ms`);
+
+    await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+    trackingSubmitGets = false;
+    await page.waitForTimeout(100);
+    assert.equal(getCommentsCallsDuringSubmit, 0, `Optimistic UI must NOT trigger extra GET /comments (got ${getCommentsCallsDuringSubmit})`);
+    log(`Optimistic UI verified: 0 extra GET /comments! POST timing: ${JSON.stringify(postTimings[postTimings.length - 1])}`);
+
+    // Verify HD 260 DPI crop upgrade at low zoom (65%)!
+    const afterPdfRegion = await page.evaluate(async (pid) => {
+      const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=open`);
+      return r.json();
+    }, projectId);
+    const pdfRegComment = afterPdfRegion.comments.find((c) => c.target_type === 'pdf_region');
+    assert(pdfRegComment && pdfRegComment.crop_url, 'pdf_region comment missing');
+    assert(pdfRegComment.context_asset.endsWith('.jpg'), `Expected JPEG context asset, got ${pdfRegComment.context_asset}`);
+    assert(pdfRegComment.ref_images.length === 1 && pdfRegComment.ref_images[0].filename.endsWith('.jpg'), `Expected 1 JPEG ref image, got ${JSON.stringify(pdfRegComment.ref_images)}`);
+    assert(
+      Math.max(pdfRegComment.ref_images[0].width, pdfRegComment.ref_images[0].height) <= 1600,
+      `Ref image should be resized <=1600px, got ${pdfRegComment.ref_images[0].width}x${pdfRegComment.ref_images[0].height}`
+    );
+
+    // Fetch upgraded HD crop & inspect pixel dimensions via Pillow!
+    const hdCropB64 = await page.evaluate(async (url) => {
+      const r = await fetch(url);
+      const buf = new Uint8Array(await r.arrayBuffer());
+      let s = '';
+      for (let i = 0; i < buf.length; i++) s += String.fromCharCode(buf[i]);
+      return btoa(s);
+    }, pdfRegComment.crop_url);
+    const hdCropPath = path.join(TESTS_DIR, 'sample_hd_crop_65zoom.png');
+    fs.writeFileSync(hdCropPath, Buffer.from(hdCropB64, 'base64'));
+
+    const hdDims = JSON.parse(
+      execFileSync(
+        'python3',
+        [
+          '-c',
+          `import json, sys; from PIL import Image
+with Image.open(sys.argv[1]) as im:
+    print(json.dumps({"w": im.size[0], "h": im.size[1], "format": im.format}))`,
+          hdCropPath,
+        ],
+        { encoding: 'utf8' }
+      )
+    );
+    const rawCanvasCropW = Math.round(lowZoomCanvas.w * pdfRegComment.bbox.w);
+    log(`65%-zoom HD Crop dims: ${hdDims.w}x${hdDims.h} (vs raw 65% canvas crop ~${rawCanvasCropW}px wide!)`);
+    assert(hdDims.w >= 1100 && hdDims.w > rawCanvasCropW * 2, `Expected pypdfium2 260 DPI HD crop (>1100px & >2x raw canvas ${rawCanvasCropW}px), got ${hdDims.w}x${hdDims.h}`);
+
+    // -----------------------------------------------------------------------
+    // 2b. Direct Server Benchmark with Real 1280x1707 Reference Photo (< 200ms target!)
+    // -----------------------------------------------------------------------
+    log('Benchmarking direct POST latency with 1280x1707 reference image + crop + context...');
+    const directBench = await page.evaluate(async ({ pid, buildFp, projectName }) => {
+      const makeBlob = (w, h, mime, q) => {
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d');
+        const g = ctx.createLinearGradient(0, 0, w, h);
+        g.addColorStop(0, '#1e3a8a');
+        g.addColorStop(1, '#10b981');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(40, 40, w - 80, 120);
+        return new Promise((res) => c.toBlob(res, mime, q));
+      };
+      // Build realistic 1280x1707 JPEG ref photo + 700x400 PNG crop + 1200x1600 JPEG context
+      const refBlob = await makeBlob(1280, 1707, 'image/jpeg', 0.88);
+      const cropBlob = await makeBlob(700, 400, 'image/png');
+      const ctxBlob = await makeBlob(1200, 1600, 'image/jpeg', 0.88);
+
+      const runs = [];
+      for (let i = 0; i < 3; i++) {
+        const fd = new FormData();
+        fd.append(
+          'payload',
+          JSON.stringify({
+            target_type: 'pdf_region',
+            comment: `Latency benchmark run ${i + 1}`,
+            project_name: projectName,
+            page: 1,
+            build_fingerprint: buildFp,
+            bbox: { x: 0.15, y: 0.5, w: 0.5, h: 0.2 },
+          })
+        );
+        fd.append('crop_image', cropBlob, 'crop.png');
+        fd.append('context_image', ctxBlob, 'context.jpg');
+        fd.append('ref_images', refBlob, 'ref_1280x1707.jpg');
+
+        const t0 = performance.now();
+        const resp = await fetch(`/_annotator/api/projects/${pid}/comments`, { method: 'POST', body: fd });
+        const body = await resp.json();
+        const elapsed = Math.round((performance.now() - t0) * 10) / 10;
+        runs.push({ status: resp.status, ms: elapsed, id: body.comment?.id, refSizeKB: Math.round(refBlob.size / 1024) });
+        if (body.comment?.id) {
+          await fetch(`/_annotator/api/projects/${pid}/comments/${body.comment.id}`, { method: 'DELETE' });
+        }
+      }
+      return runs;
+    }, { pid: projectId, buildFp: initCheck.annotatorState.currentBuildFingerprint, projectName: DEMO_PROJECT_NAME });
+
+    log(`1280x1707 ref photo POST benchmark (3 runs): ${JSON.stringify(directBench)}`);
+    const medianMs = directBench.map((r) => r.ms).sort((a, b) => a - b)[1];
+    assert(medianMs < 200, `Expected <200ms POST latency with 1280x1707 ref image, got median=${medianMs}ms`);
+
+    // -----------------------------------------------------------------------
+    // 2c. Test Forced Box Mode Persistence in localStorage & Stays Active After Submit
+    // -----------------------------------------------------------------------
+    log('Testing forced boxMode localStorage persistence & stays active after submit...');
+    await page.locator('[data-testid="ola-pdf-box-btn"]').click();
+    await page.waitForSelector('[data-testid="ola-box-banner"]', { timeout: 5000 });
+    let storedFlag = await page.evaluate(() => localStorage.getItem('ola:boxMode:v1'));
+    assert.equal(storedFlag, '1', 'Expected ola:boxMode:v1 === "1" in localStorage');
+
+    // Reload page -> forced boxMode must persist!
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('[data-testid="ola-pdf-box-btn"]', { timeout: 20000 });
+    await page.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 45000 });
+    await page.waitForSelector('[data-testid="ola-box-banner"]', { timeout: 5000 });
+    st = await page.evaluate(() => window.__overleafAnnotator.getState());
+    assert.equal(st.boxMode, true, 'Forced boxMode must persist across reload via localStorage');
+
+    // Draw a forced box starting right on text & test Composer Header Drag + Viewport Clamp + Pin!
+    const p1Rect = await page.locator('.pdfViewer .page[data-page-number="1"]').boundingBox();
+    await page.mouse.move(p1Rect.x + p1Rect.width * 0.2, p1Rect.y + p1Rect.height * 0.18);
+    await page.mouse.down();
+    await page.mouse.move(p1Rect.x + p1Rect.width * 0.78, p1Rect.y + p1Rect.height * 0.28, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForSelector('[data-testid="ola-composer"]', { timeout: 5000 });
+
+    // --- 2d. Composer Drag + Clamp + Pin (Freeze Position) ---
+    log('Testing Composer header drag, viewport clamping, and Pin toggle...');
+    const pinBtn = page.locator('[data-testid="ola-composer-pin"]');
+    assert.equal(await pinBtn.getAttribute('aria-pressed'), 'false', 'Pin should be OFF by default');
+
+    const headerEl = page.locator('[data-testid="ola-composer-header"]');
+    const composerEl = page.locator('[data-testid="ola-composer"]');
+
+    // Drag header far beyond bottom-right viewport edge -> must clamp inside [12, viewport - size - 12]
+    let hdrBox = await headerEl.boundingBox();
+    await page.mouse.move(hdrBox.x + 40, hdrBox.y + hdrBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(5000, 5000, { steps: 6 });
+    await page.mouse.up();
+    let clampedBox = await composerEl.boundingBox();
+    assert(clampedBox.x + clampedBox.width <= 1440 - 11, `Composer right edge escaped viewport: ${JSON.stringify(clampedBox)}`);
+    assert(clampedBox.y + clampedBox.height <= 900 - 11, `Composer bottom edge escaped viewport: ${JSON.stringify(clampedBox)}`);
+    assert(clampedBox.x >= 11 && clampedBox.y >= 11, `Composer top/left escaped viewport: ${JSON.stringify(clampedBox)}`);
+
+    // Drag header to a clean left-top target spot ~(96, 96)
+    hdrBox = await headerEl.boundingBox();
+    const dragDeltaX = 96 - clampedBox.x;
+    const dragDeltaY = 96 - clampedBox.y;
+    await page.mouse.move(hdrBox.x + 40, hdrBox.y + hdrBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hdrBox.x + 40 + dragDeltaX, hdrBox.y + hdrBox.height / 2 + dragDeltaY, { steps: 8 });
+    await page.mouse.up();
+
+    const movedBox = await composerEl.boundingBox();
+    assert(Math.abs(movedBox.x - 96) <= 4 && Math.abs(movedBox.y - 96) <= 4, `Expected composer near (96,96), got (${movedBox.x},${movedBox.y})`);
+
+    // Click Pin button -> must activate Pin WITHOUT dragging/shifting composer, and save to sessionStorage
+    await pinBtn.click();
+    await page.waitForTimeout(100);
+    assert.equal(await pinBtn.getAttribute('aria-pressed'), 'true', 'Pin button should be active');
+    const afterPinBox = await composerEl.boundingBox();
+    assert(Math.abs(afterPinBox.x - movedBox.x) <= 2 && Math.abs(afterPinBox.y - movedBox.y) <= 2, 'Clicking Pin button must not shift composer');
+
+    const pinnedSession = await page.evaluate(() => JSON.parse(sessionStorage.getItem('ola:composerPin:v1') || 'null'));
+    assert(pinnedSession && pinnedSession.pinned === true, `Expected sessionStorage pin state, got ${JSON.stringify(pinnedSession)}`);
+    assert(Math.abs(pinnedSession.left - Math.round(movedBox.x)) <= 2 && Math.abs(pinnedSession.top - Math.round(movedBox.y)) <= 2);
+    await page.screenshot({ path: path.join(TESTS_DIR, 'screenshot_composer_pinned.png') });
+    log(`Composer dragged & pinned at (${pinnedSession.left}, ${pinnedSession.top})!`);
+
+    // --- 2e. Pinned Composer Seamless In-Place Update (Same DOM node + Preserves Draft + Post-Submit Idle State!) ---
+    log('Testing pinned Composer seamless in-place update & draft preservation...');
+    await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="ola-composer"]');
+      if (el) el.__sameInstanceMarker = 'pinned-dom-identity-ok';
+    });
+    const draftSeedText = '未提交草稿文字保留测试';
+    await page.locator('[data-testid="ola-composer-textarea"]').fill(draftSeedText);
+    const cropSrcBeforeRedraw = await page.locator('.ola-composer-crop-wrap img').getAttribute('src');
+
+    // Redraw a new box on PDF Page 1 while Composer is open & pinned!
+    await page.mouse.move(p1Rect.x + p1Rect.width * 0.22, p1Rect.y + p1Rect.height * 0.24);
+    await page.mouse.down();
+    await page.mouse.move(p1Rect.x + p1Rect.width * 0.72, p1Rect.y + p1Rect.height * 0.34, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+
+    const sameNodeAfterRedraw = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="ola-composer"]');
+      return {
+        exists: Boolean(el),
+        marker: el?.__sameInstanceMarker || null,
+        draftVal: document.querySelector('[data-testid="ola-composer-textarea"]')?.value || '',
+        cropSrc: document.querySelector('.ola-composer-crop-wrap img')?.getAttribute('src') || '',
+      };
+    });
+    assert.equal(sameNodeAfterRedraw.marker, 'pinned-dom-identity-ok', 'Pinned Composer DOM must NOT be destroyed/recreated on redraw!');
+    assert.equal(sameNodeAfterRedraw.draftVal, draftSeedText, 'Unsent draft text must be preserved on redraw while pinned!');
+    assert.notEqual(sameNodeAfterRedraw.cropSrc, cropSrcBeforeRedraw, 'Crop preview should update in-place after redraw!');
+    log('Pinned Composer in-place redraw & draft preservation verified (exact same DOM node)!');
+
+    await page.locator('[data-testid="ola-composer-textarea"]').fill('强制框选跨文字测试（提交后保持空态）');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { timeout: 5000 });
+    await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+    await page.waitForTimeout(150);
+
+    const idleCheck = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="ola-composer"]');
+      const idle = document.querySelector('[data-testid="ola-composer-idle"]');
+      const submitBtn = document.querySelector('[data-testid="ola-composer-submit"]');
+      return {
+        marker: el?.__sameInstanceMarker || null,
+        idleText: idle?.textContent || '',
+        taVal: document.querySelector('[data-testid="ola-composer-textarea"]')?.value || '',
+        submitDisabled: Boolean(submitBtn?.disabled),
+      };
+    });
+    assert.equal(idleCheck.marker, 'pinned-dom-identity-ok', 'Pinned Composer must stay open in-place after submit!');
+    assert(/已添加 c\d+ · 继续框选或划词可新建/.test(idleCheck.idleText), `Unexpected idle text: "${idleCheck.idleText}"`);
+    assert.equal(idleCheck.taVal, '', 'Textarea should clear in idle state after submit');
+    assert.equal(idleCheck.submitDisabled, true, 'Submit button should be disabled in idle state');
+    log(`Pinned post-submit idle state verified: "${idleCheck.idleText}"`);
+
+    st = await page.evaluate(() => window.__overleafAnnotator.getState());
+    assert.equal(st.boxMode, true, 'Forced boxMode must NOT auto-exit after submit');
+    // Delete this extra temp comment so we keep clean 4-type set below
+    await page.evaluate(async (pid) => {
+      const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=open`);
+      const d = await r.json();
+      const extra = (d.comments || []).find((c) => c.comment.includes('强制框选跨文字测试'));
+      if (extra) await fetch(`/_annotator/api/projects/${pid}/comments/${extra.id}`, { method: 'DELETE' });
+      await window.__overleafAnnotator.refreshComments();
+    }, projectId);
+
+    // Exit forced boxMode via toolbar button (keep pinned Composer open in idle state to test seamless pdf_text transition!)
+    await page.locator('[data-testid="ola-pdf-box-btn"]').click();
+    await page.waitForTimeout(150);
+    st = await page.evaluate(() => window.__overleafAnnotator.getState());
+    storedFlag = await page.evaluate(() => localStorage.getItem('ola:boxMode:v1'));
+    assert.equal(st.boxMode, false, 'Toolbar button should exit forced boxMode');
+    assert.equal(storedFlag, '0', 'Toolbar button should persist boxMode=0 in localStorage');
+    log('Forced boxMode localStorage persistence & stay-open-after-submit verified!');
+
+    // -----------------------------------------------------------------------
+    // 3. Test pdf_text (Seamless In-Place Update on Pinned Composer + Re-Drag While Pinned)
+    // -----------------------------------------------------------------------
+    log('Testing pdf_text: normal mode text selection seamlessly updates pinned Composer in-place...');
+    await page.waitForSelector('.pdfViewer .page[data-page-number="1"] .textLayer span', { timeout: 20000 });
+    const targetSpanInfo = await page.evaluate(() => {
+      const spans = Array.from(document.querySelectorAll('.pdfViewer .page[data-page-number="1"] .textLayer span'));
+      const hit = spans.find((s) => (s.textContent || '').includes('Scientific manuscripts')) ||
+                  spans.find((s) => (s.textContent || '').trim().length > 25);
+      if (!hit) return null;
+      hit.scrollIntoView({ block: 'center' });
+      const r = hit.getBoundingClientRect();
+      return { text: hit.textContent, x: r.left, y: r.top, w: r.width, h: r.height };
+    });
+    assert(targetSpanInfo, 'Could not find a textLayer span on Page 1');
+
+    // Double-click SyncTeX must NOT pop float pill or exit idle state
+    await page.mouse.dblclick(targetSpanInfo.x + 20, targetSpanInfo.y + targetSpanInfo.h / 2);
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('[data-testid="ola-float-comment-btn"]').count(), 0, 'dblclick must not pop + Comment');
+    assert.equal(await page.locator('[data-testid="ola-composer-idle"]').count(), 1, 'dblclick must not overwrite idle composer');
+
+    // Single drag-select on text span -> directly updates the SAME pinned Composer DOM in-place!
+    await page.waitForTimeout(450);
+    const spanRectAfter = await page.evaluate((needle) => {
+      const spans = Array.from(document.querySelectorAll('.pdfViewer .page[data-page-number="1"] .textLayer span'));
+      const hit = spans.find((s) => (s.textContent || '').includes(needle));
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return { x: r.left, y: r.top, w: r.width, h: r.height };
+    }, targetSpanInfo.text.slice(0, 20));
+
+    await page.mouse.move(spanRectAfter.x + 4, spanRectAfter.y + spanRectAfter.h / 2);
+    await page.mouse.down();
+    await page.mouse.move(spanRectAfter.x + Math.min(spanRectAfter.w - 4, 210), spanRectAfter.y + spanRectAfter.h / 2, { steps: 10 });
+    await page.mouse.up();
+
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { state: 'detached', timeout: 5000 });
+    await page.waitForTimeout(600);
+
+    // Verify EXACT SAME DOM node was updated in-place at the FROZEN pin coordinates!
+    const pdfTextSameNode = await page.evaluate(() => document.querySelector('[data-testid="ola-composer"]')?.__sameInstanceMarker);
+    assert.equal(pdfTextSameNode, 'pinned-dom-identity-ok', 'pdf_text must update the SAME pinned Composer DOM in-place!');
+    const pdfTextComposerBox = await composerEl.boundingBox();
+    assert(
+      Math.abs(pdfTextComposerBox.x - pinnedSession.left) <= 3 &&
+      Math.abs(pdfTextComposerBox.y - pinnedSession.top) <= 3,
+      `Expected pdf_text composer at pinned (${pinnedSession.left},${pinnedSession.top}), got (${pdfTextComposerBox.x},${pdfTextComposerBox.y})`
+    );
+    log(`pdf_text seamlessly updated pinned Composer DOM in-place at (${Math.round(pdfTextComposerBox.x)}, ${Math.round(pdfTextComposerBox.y)})!`);
+
+    // Re-drag while pinned -> must update remembered coordinates in sessionStorage!
+    const hdr2 = await headerEl.boundingBox();
+    await page.mouse.move(hdr2.x + 40, hdr2.y + hdr2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hdr2.x + 40 + 120, hdr2.y + hdr2.height / 2 + 140, { steps: 6 });
+    await page.mouse.up();
+    const updatedPin = await page.evaluate(() => JSON.parse(sessionStorage.getItem('ola:composerPin:v1') || 'null'));
+    assert(
+      updatedPin && updatedPin.pinned === true &&
+      Math.abs(updatedPin.left - (pinnedSession.left + 120)) <= 4 &&
+      Math.abs(updatedPin.top - (pinnedSession.top + 140)) <= 4,
+      `Re-drag while pinned should update sessionStorage, got ${JSON.stringify(updatedPin)}`
+    );
+    log(`Re-dragged while pinned -> updated remembered coordinates to (${updatedPin.left}, ${updatedPin.top})!`);
+
+    await page.locator('[data-testid="ola-composer-textarea"]').fill('这句话建议精简修饰语，突出核心贡献');
+    await page.locator('[data-testid="ola-composer-submit"]').click();
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { timeout: 5000 });
+    await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+
+    // -----------------------------------------------------------------------
+    // 4. Test image_file + Nested/Overlapping Box Conflict Prevention (Passthrough >=6px, Inverse-Area z-index, Tag <24px Collision Avoidance, Spotlight)
+    // -----------------------------------------------------------------------
+    log('Testing image_file + overlapping/nested box passthrough, inverse-area z-index, tag collision avoidance, and spotlight...');
+    const figuresFolder = page.locator('.file-tree li[role="treeitem"][aria-label="figures"]').first();
+    if ((await figuresFolder.getAttribute('aria-expanded')) !== 'true') {
+      await figuresFolder.locator('.file-tree-entity-button, .entity-name').first().click();
+      await page.waitForTimeout(300);
+    }
+    await page.locator('.file-tree li[role="treeitem"][aria-label="overview.png"]').first().locator('.file-tree-entity-button, .entity-name').first().click();
+    await page.waitForFunction(() => {
+      const img = document.querySelector('.file-view img[src*="/blob/"]');
+      return img && img.complete && img.naturalWidth > 100;
+    }, { timeout: 15000 });
+    await page.waitForSelector('[data-testid="ola-image-overlay"]', { state: 'visible', timeout: 8000 });
+    await page.waitForTimeout(250);
+
+    // Move pinned composer far right so it doesn't overlap the left-side image preview during nested drag test
+    const hdr3 = await headerEl.boundingBox();
+    await page.mouse.move(hdr3.x + 40, hdr3.y + hdr3.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(1060, 120, { steps: 6 });
+    await page.mouse.up();
+    const imgPin = await page.evaluate(() => JSON.parse(sessionStorage.getItem('ola:composerPin:v1') || 'null'));
+
+    // 4a. Draw LARGE outer box on figures/overview.png (x=0.06..0.90, y=0.20..0.82)
+    const imgRect = await page.locator('[data-testid="ola-image-overlay"]').boundingBox();
+    await page.mouse.move(imgRect.x + imgRect.width * 0.06, imgRect.y + imgRect.height * 0.20);
+    await page.mouse.down();
+    await page.mouse.move(imgRect.x + imgRect.width * 0.90, imgRect.y + imgRect.height * 0.82, { steps: 8 });
+    await page.mouse.up();
+
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { state: 'detached', timeout: 5000 });
+    const imgComposerBox = await composerEl.boundingBox();
+    assert(
+      Math.abs(imgComposerBox.x - imgPin.left) <= 3 &&
+      Math.abs(imgComposerBox.y - imgPin.top) <= 3,
+      `Expected image_file composer at pin (${imgPin.left},${imgPin.top}), got (${imgComposerBox.x},${imgComposerBox.y})`
+    );
+
+    // Test window resize clamping while pinned composer is open
+    await page.setViewportSize({ width: 900, height: 460 });
+    await page.waitForTimeout(200);
+    const resizedBox = await composerEl.boundingBox();
+    assert(
+      resizedBox.x + resizedBox.width <= 900 - 10 && resizedBox.y + resizedBox.height <= 460 - 10,
+      `Composer did not clamp on viewport shrink: ${JSON.stringify(resizedBox)}`
+    );
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(200);
+    log('Viewport resize clamping verified!');
+
+    await page.locator('[data-testid="ola-composer-textarea"]').fill('外层整图边框略宽，整体留白可收紧');
+    await page.locator('[data-testid="ola-composer-submit"]').click();
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { timeout: 5000 });
+    await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+    await page.waitForTimeout(200);
+
+    // 4b. Drag-passthrough (>=6px) starting INSIDE the existing Large Box near its top-left corner (<24px)!
+    const imgRect2 = await page.locator('[data-testid="ola-image-overlay"]').boundingBox();
+    const innerStartX = imgRect2.x + imgRect2.width * 0.075; // ~8px right of outer box top-left!
+    const innerStartY = imgRect2.y + imgRect2.height * 0.22;  // ~6px below outer box top-left!
+    const innerEndX = imgRect2.x + imgRect2.width * 0.34;
+    const innerEndY = imgRect2.y + imgRect2.height * 0.70;
+    await page.mouse.move(innerStartX, innerStartY);
+    await page.mouse.down();
+    await page.mouse.move(innerEndX, innerEndY, { steps: 10 });
+    await page.mouse.up();
+
+    // Dragging inside existing pin MUST pass through & update composer (NOT open drawer!)
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { state: 'detached', timeout: 5000 });
+    assert.equal((await page.evaluate(() => window.__overleafAnnotator.getState())).drawerOpen, false, 'Drag passthrough inside existing pin must NOT open drawer');
+    await page.locator('[data-testid="ola-composer-textarea"]').fill('Visual Encoder 字体略小，且与右箭头对齐略偏上');
+    await page.locator('[data-testid="ola-composer-submit"]').click();
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { timeout: 5000 });
+    await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+    await page.waitForTimeout(250);
+
+    // 4c. Verify inverse-area z-index AND <24px corner tag collision avoidance!
+    const overlapInfo = await page.evaluate(() => {
+      const pins = Array.from(document.querySelectorAll('[data-testid="ola-image-overlay"] > .ola-box-pin'));
+      return pins.map((p) => {
+        const pr = p.getBoundingClientRect();
+        const tag = p.querySelector('.ola-box-tag');
+        const tr = tag.getBoundingClientRect();
+        return {
+          id: p.dataset.commentId,
+          shortId: p.dataset.shortId,
+          area: Math.round(pr.width * pr.height),
+          zIndex: parseInt(p.style.zIndex || '0', 10),
+          tagPos: tag.dataset.tagPos,
+          tagRect: { l: Math.round(tr.left), t: Math.round(tr.top), r: Math.round(tr.right), b: Math.round(tr.bottom) },
+        };
+      });
+    });
+    log(`Nested/overlapping boxes geometry: ${JSON.stringify(overlapInfo)}`);
+    assert.equal(overlapInfo.length, 2, `Expected 2 nested boxes on overview.png, got ${overlapInfo.length}`);
+    const [largeBox, smallBox] = overlapInfo.sort((a, b) => b.area - a.area);
+    assert(smallBox.zIndex > largeBox.zIndex, `Small nested box must have higher z-index (${smallBox.zIndex} vs ${largeBox.zIndex})`);
+    assert.notEqual(smallBox.tagPos, largeBox.tagPos, `Nearby (<24px) tags must relocate to different corners (both were ${largeBox.tagPos})`);
+    const t1 = largeBox.tagRect;
+    const t2 = smallBox.tagRect;
+    const tagsOverlap = !(t1.r <= t2.l || t2.r <= t1.l || t1.b <= t2.t || t2.b <= t1.t);
+    assert.equal(tagsOverlap, false, `Corner tags must NOT overlap: ${JSON.stringify([t1, t2])}`);
+
+    // Hover small box -> verify spotlight class & screenshot!
+    await page.locator(`[data-testid="ola-image-overlay"] .ola-box-pin[data-comment-id="${smallBox.id}"]`).hover();
+    await page.waitForTimeout(150);
+    const spotActive = await page.evaluate((sid) => ({
+      containerHasSpot: document.querySelector('[data-testid="ola-image-overlay"]')?.classList.contains('ola-has-spotlight'),
+      pinHasSpot: document.querySelector(`[data-testid="ola-image-overlay"] .ola-box-pin[data-comment-id="${sid}"]`)?.classList.contains('ola-spotlight'),
+    }), smallBox.id);
+    assert.equal(spotActive.containerHasSpot, true, 'Hovering pin should set .ola-has-spotlight on overlay');
+    assert.equal(spotActive.pinHasSpot, true, 'Hovered pin should have .ola-spotlight');
+    await page.screenshot({ path: path.join(TESTS_DIR, 'screenshot_overlap_boxes.png') });
+
+    // 4d. Short click (<6px) inside Small Nested Box -> selects Small Box & opens drawer!
+    await page.mouse.click(innerStartX + 40, innerStartY + 40);
+    await page.waitForTimeout(250);
+    assert.equal((await page.evaluate(() => window.__overleafAnnotator.getState())).drawerOpen, true, 'Short click (<6px) on nested small box should open drawer');
+    await page.evaluate(() => window.__overleafAnnotator.closeDrawer());
+
+    // Delete the extra outer large box so the project cleanly keeps the 4 canonical target-type comments
+    await page.evaluate(async ({ pid, cid }) => {
+      await fetch(`/_annotator/api/projects/${pid}/comments/${cid}`, { method: 'DELETE' });
+      await window.__overleafAnnotator.refreshComments();
+    }, { pid: projectId, cid: largeBox.id });
+    log('Overlapping/nested box passthrough, inverse-area z-index, tag collision avoidance, and spotlight verified!');
+
+    // -----------------------------------------------------------------------
+    // 5. Test tex_selection (Same Pinned DOM Update + Unpin Closes Idle & Restores Follow-Selection!)
+    // -----------------------------------------------------------------------
+    log('Testing tex_selection: main.tex CodeMirror 6 selection, pinned position & unpin restore...');
+    await page.locator('.file-tree li[role="treeitem"][aria-label="main.tex"]').first().locator('.file-tree-entity-button, .entity-name').first().click();
+    await page.waitForSelector('.cm-editor .cm-content .cm-line', { timeout: 15000 });
+    await page.waitForTimeout(350);
+
+    await page.evaluate(() => {
+      const content = document.querySelector('.cm-editor .cm-content');
+      const view = content?.cmView?.view;
+      const l1 = view.state.doc.line(Math.min(14, view.state.doc.lines));
+      const l2 = view.state.doc.line(Math.min(16, view.state.doc.lines));
+      view.dispatch({ selection: { anchor: l1.from, head: l2.to }, scrollIntoView: true });
+      view.focus();
+    });
+    await page.locator('.cm-editor .cm-content').dispatchEvent('mouseup');
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { state: 'detached', timeout: 5000 });
+
+    const texPinnedBox = await composerEl.boundingBox();
+    assert(
+      Math.abs(texPinnedBox.x - imgPin.left) <= 3 &&
+      Math.abs(texPinnedBox.y - imgPin.top) <= 3,
+      `Expected tex_selection composer at pin (${imgPin.left},${imgPin.top}), got (${texPinnedBox.x},${texPinnedBox.y})`
+    );
+
+    await page.locator('[data-testid="ola-composer-textarea"]').fill('Abstract 建议补上一句 260 DPI 清晰度与低延迟数据');
+    await page.locator('[data-testid="ola-composer-submit"]').click();
+    await page.waitForSelector('[data-testid="ola-composer-idle"]', { timeout: 5000 });
+    await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+
+    // Clicking Pin (unpin) while in idle state -> closes composer & clears sessionStorage!
+    await pinBtn.click();
+    await page.waitForSelector('[data-testid="ola-composer"]', { state: 'detached', timeout: 3000 });
+    const clearedPin = await page.evaluate(() => sessionStorage.getItem('ola:composerPin:v1'));
+    assert.equal(clearedPin, null, 'Unpinning should clear sessionStorage pin state');
+
+    // Re-open tex_selection after unpinning -> shows + Comment pill & follows selection!
+    await page.locator('.cm-editor .cm-content').dispatchEvent('mouseup');
+    await page.waitForSelector('[data-testid="ola-float-comment-btn"]', { timeout: 5000 });
+    await page.locator('[data-testid="ola-float-comment-btn"]').click();
+    await page.waitForSelector('[data-testid="ola-composer"]', { timeout: 5000 });
+    const unpinnedBox = await composerEl.boundingBox();
+    assert(
+      Math.abs(unpinnedBox.x - imgPin.left) > 20 || Math.abs(unpinnedBox.y - imgPin.top) > 20,
+      `Expected unpinned composer to follow selection instead of old pin (${imgPin.left},${imgPin.top}), got (${unpinnedBox.x},${unpinnedBox.y})`
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="ola-composer"]', { state: 'detached', timeout: 3000 });
+    log(`Unpinning closed idle composer & restored follow-selection placement (${Math.round(unpinnedBox.x)}, ${Math.round(unpinnedBox.y)})!`);
+
+    // -----------------------------------------------------------------------
+    // 6. Floating Drawer (0 Reflow) + Soft Delete 5s Undo + Recompile Stale Build Protection
+    // -----------------------------------------------------------------------
+    log('Testing drawer (0 reflow), soft delete 5s Undo, and recompile stale build protection...');
+    const pdfWidthBefore = (await page.locator('.pdf-viewer').boundingBox()).width;
+    await page.locator('[data-testid="ola-launcher"]').click();
+    await page.waitForTimeout(250);
+    const pdfWidthAfter = (await page.locator('.pdf-viewer').boundingBox()).width;
+    assert.equal(Math.round(pdfWidthBefore), Math.round(pdfWidthAfter), 'Drawer must not squeeze PDF pane');
+    assert.equal(await page.locator('.ola-card').count(), 4, 'Expected 4 open cards in drawer');
+
+    const lastCard = page.locator('.ola-card').last();
+    await lastCard.hover();
+    await lastCard.locator('button[title="删除"]').click();
+    await page.waitForSelector('.ola-toast-undo', { timeout: 5000 });
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.ola-card').count(), 3, 'Card should disappear on soft delete');
+    await page.locator('.ola-toast-undo').click();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('.ola-card').count(), 4, 'Undo should restore deleted card');
+
+    const buildBefore = (await page.evaluate(() => window.__overleafAnnotator.getState())).currentBuildFingerprint;
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const view = document.querySelector('.cm-editor .cm-content')?.cmView?.view;
+      if (view) view.dispatch({ changes: { from: view.state.doc.length, insert: '\n% recompile opt check\n' } });
+    });
+    await page.waitForTimeout(400);
+    await page.locator('.toolbar-pdf-hybrid button:has-text("Recompile"), .btn-recompile').first().click();
+    await page.waitForFunction(
+      (prev) => {
+        const cur = window.__overleafAnnotator?.getState()?.currentBuildFingerprint;
+        return cur && cur !== prev;
+      },
+      buildBefore,
+      { timeout: 45000 }
+    );
+    await page.waitForTimeout(1000);
+    assert.equal(await page.locator('.pdfViewer .ola-page-layer .ola-box-pin').count(), 0, 'Stale boxes must hide after recompile');
+
+    await page.locator('[data-testid="ola-launcher"]').click();
+    await page.waitForTimeout(250);
+    assert((await page.locator('.ola-drawer .ola-chip-warn:has-text("较早编译版本")').count()) >= 2, 'Expected stale build badges');
+
+    // -----------------------------------------------------------------------
+    // 7. CLI Token + Security Boundaries + Zero CSP/JS Errors
+    // -----------------------------------------------------------------------
+    log('Generating CLI token and verifying security boundaries...');
+    await page.locator('[data-testid="ola-token-settings-btn"]').click();
+    await page.waitForSelector('button:has-text("一键生成 CLI Token")', { timeout: 5000 });
+    await page.locator('button:has-text("一键生成 CLI Token")').click();
+    await page.waitForSelector('.ola-code-block', { timeout: 5000 });
+    const rawToken = (await page.locator('.ola-code-block').first().innerText()).trim();
+
+    const commentsData = await page.evaluate(async (pid) => {
+      const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=all`);
+      return r.json();
+    }, projectId);
+    const byType = Object.fromEntries(commentsData.comments.map((c) => [c.target_type, c]));
+    log(`pdf_text SyncTeX result: file=${byType.pdf_text.synctex_file}, line=${byType.pdf_text.synctex_line}`);
+    assert.equal(byType.image_file.file_path, 'figures/overview.png');
+    assert.equal(byType.tex_selection.file_path, 'main.tex');
+
+    // Security checks
+    assert.equal((await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments`)).status, 401);
+    assert.equal((await fetch(`${BASE_URL}${byType.pdf_region.crop_url}`)).status, 401);
+    assert.equal(
+      (await fetch(`${BASE_URL}/_annotator/api/projects/000000000000000000000000/comments`, {
+        headers: { Authorization: `Bearer ${rawToken}` },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${BASE_URL}/_annotator/api/tokens`, {
+        headers: { Authorization: `Bearer ${rawToken}` },
+      })).status,
+      403
+    );
+
+    const outsiderCtx = await browser.newContext();
+    const outsiderPage = await outsiderCtx.newPage();
+    await login(outsiderPage, OUTSIDER_EMAIL, OUTSIDER_PASS);
+    const outStatus = await outsiderPage.evaluate(
+      async ({ pid, cropUrl }) => ({
+        comments: (await fetch(`/_annotator/api/projects/${pid}/comments`)).status,
+        asset: (await fetch(cropUrl)).status,
+      }),
+      { pid: projectId, cropUrl: byType.pdf_region.crop_url }
+    );
+    assert.equal(outStatus.comments, 403);
+    assert.equal(outStatus.asset, 403);
+    await outsiderCtx.close();
+
+    // Return from token panel to live drawer list for ETag/304 auto-sync check
+    await page.evaluate(() => window.__overleafAnnotator.openDrawer());
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.ola-card').count(), 4, 'Expected 4 open cards in drawer before auto-sync test');
+
+    // -----------------------------------------------------------------------
+    // 8. ETag / If-None-Match (304 Not Modified, Weak ETag) + Live Auto-Sync + ol-comments / ols-comments CLI
+    // -----------------------------------------------------------------------
+    log('Testing ETag / If-None-Match (304 + Cloudflare W/ ETag) & live browser auto-sync...');
+    // Populate frontend commentsEtag cleanly
+    await page.evaluate(() => window.__overleafAnnotator.refreshComments());
+    const stateBeforeSync = await page.evaluate(() => window.__overleafAnnotator.getState());
+    assert(stateBeforeSync.commentsEtag, 'Expected frontend to store ETag after refreshComments');
+    const revBeforeSync = stateBeforeSync.commentsRevision;
+    assert(revBeforeSync >= 1, `Expected revision >= 1, got ${revBeforeSync}`);
+
+    // Direct HTTP ETag & 304 checks (exact ETag + Cloudflare-weakened W/ ETag)
+    const etagRes1 = await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments?status=open`, {
+      headers: { Authorization: `Bearer ${rawToken}` },
+    });
+    assert.equal(etagRes1.status, 200);
+    const serverEtag = etagRes1.headers.get('etag');
+    const etagBody1 = await etagRes1.json();
+    assert(serverEtag && serverEtag.includes(`-r${etagBody1.revision}-`), `Unexpected ETag header: ${serverEtag}`);
+
+    const etagRes304 = await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments?status=open`, {
+      headers: { Authorization: `Bearer ${rawToken}`, 'If-None-Match': serverEtag },
+    });
+    assert.equal(etagRes304.status, 304, `Expected 304 Not Modified for exact ETag, got ${etagRes304.status}`);
+
+    const etagResWeak304 = await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments?status=open`, {
+      headers: { Authorization: `Bearer ${rawToken}`, 'If-None-Match': `W/${serverEtag}` },
+    });
+    assert.equal(etagResWeak304.status, 304, `Expected 304 Not Modified for weak W/ ETag, got ${etagResWeak304.status}`);
+
+    // Frontend silent poll hits 304 Not Modified when unchanged
+    const pollIdleRes = await page.evaluate(() => window.__overleafAnnotator.pollNow());
+    assert.equal(pollIdleRes, 'not_modified', `Expected pollNow() -> 'not_modified', got ${pollIdleRes}`);
+
+    // Frontend silent poll skips cleanly while user is inline-editing a card
+    const firstCard = page.locator('.ola-card').first();
+    await firstCard.hover();
+    await firstCard.locator('button[title="编辑"]').click();
+    await page.waitForSelector('.ola-card textarea', { timeout: 3000 });
+    const pollEditRes = await page.evaluate(() => window.__overleafAnnotator.pollNow());
+    assert.equal(pollEditRes, 'skipped', `Expected pollNow() -> 'skipped' while inline editing, got ${pollEditRes}`);
+    await page.locator('.ola-card button:has-text("取消")').click();
+    await page.waitForSelector('.ola-card textarea', { state: 'detached', timeout: 3000 });
+    log('ETag 304 (exact & weak W/) + inline-edit sync guard verified!');
+
+    log('Testing ol-comments CLI full closed loop (PNG crops + JPEG contexts/refs)...');
+    const tmpBase = path.join(TESTS_DIR, 'tmp_cli_test');
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+    const fakeSyncDir = path.join(tmpBase, 'paper-repo');
+    const outDir = path.join(tmpBase, 'pulled-inbox');
+    const fakeHome = path.join(tmpBase, 'fake-home');
+    fs.mkdirSync(fakeSyncDir, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeSyncDir, '.olsync-state.json'),
+      JSON.stringify({ projectName: DEMO_PROJECT_NAME })
+    );
+
+    const cliEnv = { ...process.env, HOME: fakeHome };
+    const runCli = (args, cwd = fakeSyncDir, envOverride = cliEnv, bin = CLI_BIN) =>
+      execFileSync(bin, args, { cwd, env: envOverride, encoding: 'utf8' });
+
+    runCli(['init', '--url', BASE_URL, '--token', rawToken, '--out', '../pulled-inbox']);
+    const pullOut = runCli(['pull']);
+    log(`CLI pull:\n${pullOut.trim()}`);
+
+    const inboxMd = fs.readFileSync(path.join(outDir, 'inbox.md'), 'utf8');
+    const pathMatches = [...inboxMd.matchAll(/^- (?:Crop|Context|Reference): (.+)$/gm)].map((m) => m[1].trim());
+    assert(pathMatches.length >= 5, `Expected >=5 asset paths, got ${pathMatches.length}`);
+
+    const imgCheck = execFileSync(
+      'python3',
+      [
+        '-c',
+        `
+import json, sys
+from pathlib import Path
+from PIL import Image
+
+paths = json.loads(sys.argv[1])
+for p in paths:
+    with Image.open(p) as im:
+        im.verify()
+    with Image.open(p) as im:
+        w, h = im.size
+        fmt = im.format
+        assert w > 10 and h > 10
+        if "/context/" in p:
+            rgb = im.convert("RGB")
+            red_px = sum(1 for r, g, b in rgb.getdata() if r > 200 and g < 95 and b < 95)
+            assert red_px > 50, f"context {p} lacks red highlight box (red_px={red_px})"
+        print(f"OK {Path(p).parent.name}/{Path(p).name}: {w}x{h} ({fmt}, {Path(p).stat().st_size//1024}KB)")
+`,
+        JSON.stringify(pathMatches),
+      ],
+      { encoding: 'utf8' }
+    );
+    log(`Asset validation:\n${imgCheck.trim()}`);
+
+    // Resolve 2 comments externally via CLI -> verify ETag bumps & open browser auto-syncs on focus!
+    const c1 = byType.pdf_region.short_id;
+    const c2 = byType.pdf_text.short_id;
+    runCli(['resolve', c1, c2, '--note', '已按高清裁剪图修改并同步']);
+
+    // Server must now return 200 (not 304) for the old ETag with higher revision
+    const etagResAfter = await fetch(`${BASE_URL}/_annotator/api/projects/${projectId}/comments?status=open`, {
+      headers: { Authorization: `Bearer ${rawToken}`, 'If-None-Match': serverEtag },
+    });
+    assert.equal(etagResAfter.status, 200, `Expected 200 after external CLI resolve, got ${etagResAfter.status}`);
+    const etagBodyAfter = await etagResAfter.json();
+    assert(etagBodyAfter.revision > etagBody1.revision, `Expected revision bump (${etagBodyAfter.revision} > ${etagBody1.revision})`);
+
+    // Trigger browser window focus -> live drawer & badge must automatically drop from 4 -> 2 without reload!
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.waitForFunction(
+      (prevRev) => {
+        const s = window.__overleafAnnotator?.getState();
+        return s && s.commentsRevision > prevRev && s.counts?.open_count === 2;
+      },
+      revBeforeSync,
+      { timeout: 6000 }
+    );
+    const liveCardCount = await page.locator('.ola-card').count();
+    assert.equal(liveCardCount, 2, `Expected live drawer to auto-sync to 2 open cards after CLI resolve, got ${liveCardCount}`);
+    const badgeCountText = (await page.locator('[data-testid="ola-launcher"]').innerText()).trim();
+    assert(badgeCountText.includes('2'), `Expected launcher badge to auto-update to 2, got "${badgeCountText}"`);
+    log(`Live auto-sync verified: external CLI resolve bumped revision ${revBeforeSync} -> ${etagBodyAfter.revision} and updated open browser UI (4 -> 2) without reload!`);
+
+    // -----------------------------------------------------------------------
+    // 8b. Decoupled overleaf-sync (`ols-comments`) Plugin Protocol via OLS_* Env Vars
+    // -----------------------------------------------------------------------
+    log('Testing decoupled ols-comments plugin protocol (OLS_* env vars: token & Overleaf cookie auth)...');
+    const olsWorkspace = path.join(tmpBase, 'ols-synced-paper');
+    const olsHome = path.join(tmpBase, 'ols-empty-home');
+    fs.mkdirSync(olsWorkspace, { recursive: true });
+    fs.mkdirSync(olsHome, { recursive: true });
+
+    // Subtest A: OLS_AUTH_FILE with API token (zero .ol-comments.json, zero ~/.ol-comments/config.json)
+    const olsTokenAuth = path.join(tmpBase, 'ols_token_auth.json');
+    fs.writeFileSync(olsTokenAuth, JSON.stringify({ token: rawToken }));
+    const olsTokenEnv = {
+      ...process.env,
+      HOME: olsHome,
+      OLS_SERVER_URL: BASE_URL,
+      OLS_PROJECT_ID: projectId,
+      OLS_PROJECT_NAME: DEMO_PROJECT_NAME,
+      OLS_LOCAL_PATH: olsWorkspace,
+      OLS_AUTH_FILE: olsTokenAuth,
+    };
+    const olsPullOut = runCli(['pull'], olsWorkspace, olsTokenEnv, OLS_CLI_BIN);
+    log(`ols-comments pull (OLS_* token):\n${olsPullOut.trim()}`);
+    // Verify output landed OUTSIDE OLS_LOCAL_PATH (sibling ol-comments-inbox/<slug>)
+    const olsJsonLine = olsPullOut.split('\n').find((l) => l.startsWith('Inbox JSON'));
+    assert(olsJsonLine, `Missing Inbox JSON line in ols-comments pull output: ${olsPullOut}`);
+    const olsJsonPath = olsJsonLine.split(':').slice(1).join(':').trim();
+    const olsOutDir = path.dirname(olsJsonPath);
+    assert(!olsOutDir.startsWith(olsWorkspace + path.sep), `ols-comments default output must be outside OLS_LOCAL_PATH (${olsOutDir})`);
+    const olsInboxJson = JSON.parse(fs.readFileSync(olsJsonPath, 'utf8'));
+    assert.equal(olsInboxJson.count, 2, `Expected 2 open comments via ols-comments pull, got ${olsInboxJson.count}`);
+
+    // Subtest B: OLS_AUTH_FILE with Overleaf browser session cookies (ZERO API token!)
+    const browserCookies = await reviewerCtx.cookies(BASE_URL);
+    const olsCookieAuth = path.join(tmpBase, 'ols_cookie_auth.json');
+    fs.writeFileSync(olsCookieAuth, JSON.stringify({ cookies: browserCookies }));
+    const olsCookieEnv = {
+      ...process.env,
+      HOME: olsHome,
+      OLS_SERVER_URL: BASE_URL,
+      OLS_PROJECT_ID: projectId,
+      OLS_PROJECT_NAME: DEMO_PROJECT_NAME,
+      OLS_LOCAL_PATH: olsWorkspace,
+      OLS_AUTH_FILE: olsCookieAuth,
+    };
+    const olsCookieListRaw = runCli(['list', '--json'], olsWorkspace, olsCookieEnv, OLS_CLI_BIN);
+    const olsCookieList = JSON.parse(olsCookieListRaw);
+    assert.equal((olsCookieList.comments || []).length, 2, `Expected 2 open comments via OLS_AUTH_FILE cookie auth, got ${(olsCookieList.comments || []).length}`);
+    log('ols-comments OLS_* plugin protocol verified (both token & Overleaf session cookie auth, output safely outside sync dir)!');
+
+    // Final CSP & console error check before closing reviewer context
+    const finalCsp = await page.evaluate(() => window.__cspViolations || []);
+    assert.equal(finalCsp.length, 0, `CSP violations: ${JSON.stringify(finalCsp)}`);
+    assert.equal(pageErrors.length, 0, `Page errors: ${JSON.stringify(pageErrors)}`);
+    const badConsole = consoleErrors.filter(
+      (e) => e.includes('_annotator') || e.includes('Content Security Policy') || e.includes('removeChild') || e.includes('NotFoundError')
+    );
+    assert.equal(badConsole.length, 0, `Bad console errors: ${JSON.stringify(badConsole)}`);
+
+    await reviewerCtx.close();
+
+    runCli(['pull']);
+    const inboxJson2 = JSON.parse(fs.readFileSync(path.join(outDir, 'inbox.json'), 'utf8'));
+    assert.equal(inboxJson2.count, 2, 'Expected 2 open comments after resolving 2');
+
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+
+    log('========================================================');
+    log('ALL OPTIMIZATION & E2E CHECKS PASSED SUCCESSFULLY!');
+    log(`65%-Zoom HD Crop sample (pypdfium2 260 DPI): ${hdCropPath} (${hdDims.w}x${hdDims.h})`);
+    log(`1280x1707 ref photo POST median latency: ${medianMs}ms (< 200ms target!)`);
+    log('========================================================');
+  } finally {
+    await browser.close();
+  }
+}
+
+run().catch((err) => {
+  console.error('[E2E] FAILED:', err);
+  process.exit(1);
+});
