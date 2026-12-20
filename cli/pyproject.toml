@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "overleaf-annotator-cli"
+version = "1.1.0"
+description = "Cross-platform stdlib-only CLI for Overleaf Annotator (ol-comments & ols-comments)."
+requires-python = ">=3.10"
+license = "MIT"
+keywords = ["overleaf", "latex", "annotations", "ai-agent", "cli"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Kalopers/overleaf-annotator"
+Repository = "https://github.com/Kalopers/overleaf-annotator"
+
+[project.scripts]
+ol-comments = "ol_comments:main"
+ols-comments = "ol_comments:main_ols"
+
+[tool.setuptools]
+py-modules = ["ol_comments"]

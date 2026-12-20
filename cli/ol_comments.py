@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -54,9 +55,18 @@ def load_json_file(path: Path) -> dict[str, Any]:
         raise SystemExit(f"Error: failed to read {path}: {exc}") from exc
 
 
-def save_global_config(url: str, token: str) -> None:
+def save_global_config(
+    url: str,
+    token: Optional[str] = None,
+    auth_file: Optional[str] = None,
+) -> None:
     GLOBAL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    data = {"url": url.rstrip("/"), "token": token.strip()}
+    data = load_json_file(GLOBAL_CONFIG_PATH)
+    data["url"] = url.rstrip("/")
+    if token:
+        data["token"] = token.strip()
+    if auth_file:
+        data["auth_file"] = auth_file
     GLOBAL_CONFIG_PATH.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -102,7 +112,7 @@ def parse_ols_auth_file(auth_file_path: str) -> tuple[Optional[AuthCredential], 
 
     if isinstance(data, dict):
         url_hint = None
-        for ukey in ("url", "server_url", "serverUrl", "host", "base_url"):
+        for ukey in ("url", "server", "server_url", "serverUrl", "host", "base_url"):
             uval = data.get(ukey)
             if isinstance(uval, str) and uval.strip():
                 url_hint = uval.strip().rstrip("/")
@@ -249,43 +259,78 @@ def api_request(
 def resolve_credentials(
     url_arg: Optional[str] = None,
     token_arg: Optional[str] = None,
+    auth_file_arg: Optional[str] = None,
 ) -> tuple[str, AuthCredential, Optional[Path], dict[str, Any]]:
     ws_path = find_workspace_config()
     ws_cfg = load_json_file(ws_path) if ws_path else {}
     global_cfg = load_json_file(GLOBAL_CONFIG_PATH)
 
-    ols_auth_file = (os.getenv("OLS_AUTH_FILE") or "").strip()
-    ols_cred: Optional[AuthCredential] = None
-    ols_auth_url: Optional[str] = None
-    if ols_auth_file:
-        ols_cred, ols_auth_url = parse_ols_auth_file(ols_auth_file)
-
-    url = (
-        url_arg
-        or os.getenv("OL_COMMENTS_URL")
-        or os.getenv("OLS_SERVER_URL")
-        or ws_cfg.get("url")
-        or global_cfg.get("url")
-        or ols_auth_url
-        or ""
-    ).strip().rstrip("/")
-
-    raw_token = (
-        token_arg
-        or os.getenv("OL_COMMENTS_TOKEN")
-        or global_cfg.get("token")
+    raw_auth_file = (
+        auth_file_arg
+        or os.getenv("OLS_AUTH_FILE")
+        or ws_cfg.get("auth_file")
+        or global_cfg.get("auth_file")
         or ""
     ).strip()
 
-    cred: Optional[AuthCredential] = (
-        AuthCredential("bearer", raw_token) if raw_token else ols_cred
-    )
+    auth_file_cred: Optional[AuthCredential] = None
+    auth_file_url: Optional[str] = None
+    if raw_auth_file:
+        af_path = Path(raw_auth_file).expanduser()
+        if not af_path.is_absolute() and not auth_file_arg and ws_path:
+            candidate = (ws_path.parent / af_path).resolve()
+            if candidate.is_file():
+                af_path = candidate
+        if auth_file_arg and not af_path.is_file():
+            raise SystemExit(f"Error: auth file not found: {af_path}")
+        auth_file_cred, auth_file_url = parse_ols_auth_file(str(af_path))
+        if auth_file_arg and auth_file_cred is None:
+            raise SystemExit(f"Error: no usable token or cookies found in auth file: {af_path}")
+
+    if auth_file_arg:
+        url = (
+            url_arg
+            or auth_file_url
+            or os.getenv("OL_COMMENTS_URL")
+            or os.getenv("OLS_SERVER_URL")
+            or ws_cfg.get("url")
+            or global_cfg.get("url")
+            or ""
+        ).strip().rstrip("/")
+    else:
+        url = (
+            url_arg
+            or os.getenv("OL_COMMENTS_URL")
+            or os.getenv("OLS_SERVER_URL")
+            or ws_cfg.get("url")
+            or global_cfg.get("url")
+            or auth_file_url
+            or ""
+        ).strip().rstrip("/")
+
+    if token_arg:
+        cred: Optional[AuthCredential] = AuthCredential("bearer", token_arg.strip())
+    elif auth_file_arg and auth_file_cred is not None:
+        cred = auth_file_cred
+    else:
+        raw_token = (
+            os.getenv("OL_COMMENTS_TOKEN")
+            or global_cfg.get("token")
+            or ""
+        ).strip()
+        # Prefer workspace-bound auth_file over unrelated global token if workspace explicitly saved auth_file
+        if ws_cfg.get("auth_file") and auth_file_cred is not None and not os.getenv("OL_COMMENTS_TOKEN"):
+            cred = auth_file_cred
+        elif raw_token:
+            cred = AuthCredential("bearer", raw_token)
+        else:
+            cred = auth_file_cred
 
     if not url or cred is None:
         raise SystemExit(
             "Not configured. Run:\n"
             "  ol-comments init --url <overleaf_url> --token <cli_token>\n"
-            "Or invoke via overleaf-sync with OLS_SERVER_URL and OLS_AUTH_FILE / OL_COMMENTS_TOKEN."
+            "Or pass `--auth-file /path/to/.olauth` (or invoke via overleaf-sync OLS_* env vars)."
         )
     return url, cred, ws_path, ws_cfg
 
@@ -505,12 +550,89 @@ def render_local_inbox_md(payload: dict[str, Any], out_dir: Path) -> str:
 
             lines.append("")
             lines.append(f"**Comment:** {c.get('comment', '')}")
+            replies = c.get("replies") or []
+            if replies:
+                lines.append("")
+                lines.append("- **Replies:**")
+                for rep in replies:
+                    rauth = (rep.get("author") or {}).get("name") or "User"
+                    rts = rep.get("created_at") or ""
+                    rbody = " ".join(str(rep.get("body") or "").splitlines()).strip()
+                    lines.append(f"  - *{rauth}* (`{rts}`): {rbody}")
             if c.get("resolution_note"):
                 lines.append("")
                 lines.append(f"**Resolution Note:** {c['resolution_note']}")
             lines.append("")
 
     return "\n".join(lines)
+
+
+def build_agent_prompt(payload: dict[str, Any], out_dir: Path) -> str:
+    proj = payload.get("project") or {}
+    pname = proj.get("name") or proj.get("id") or "Overleaf Project"
+    comments = payload.get("comments") or []
+    inbox_md = (out_dir.resolve() / "inbox.md").as_posix()
+
+    lines = [
+        f'Please inspect the Overleaf review comments pulled for "{pname}" ({len(comments)} comment(s)):',
+        f"1. Read `{inbox_md}` and inspect every referenced image in `crops/`, `context/`, and `refs/`.",
+        "2. Update the corresponding LaTeX source files and/or figure scripts locally.",
+        '3. After verifying and syncing back to Overleaf, run `ol-comments resolve --all --note "Updated and synced"` to mark them resolved.',
+    ]
+    if comments:
+        lines.append("")
+        lines.append("Open comments summary:")
+        for c in comments[:20]:
+            ttype = c.get("target_type") or ""
+            if ttype in ("pdf_region", "pdf_text"):
+                loc = f"PDF p.{c.get('page') or '?'}"
+                if c.get("synctex_file"):
+                    loc += f" ({c['synctex_file']}:{c.get('synctex_line') or ''})"
+            elif ttype == "image_file":
+                loc = str(c.get("file_path") or "image")
+            else:
+                loc = f"{c.get('file_path') or 'main.tex'}:L{c.get('start_line')}-{c.get('end_line')}"
+            snippet = " ".join(str(c.get("comment") or "").split())[:120]
+            lines.append(f"- [{c.get('short_id')}] ({loc}): {snippet}")
+    return "\n".join(lines)
+
+
+def copy_to_clipboard(text: str) -> tuple[bool, str]:
+    """Copy text to system clipboard across Windows, macOS, and Linux."""
+    candidates: list[tuple[list[str], bytes]] = []
+    encoded = text.encode("utf-8")
+
+    if os.name == "nt":
+        candidates.append((["powershell", "-NoProfile", "-Command", "Set-Clipboard"], encoded))
+        candidates.append((["clip"], text.encode("utf-16le")))
+    elif sys.platform == "darwin":
+        candidates.append((["pbcopy"], encoded))
+    else:
+        if os.getenv("WAYLAND_DISPLAY"):
+            candidates.append((["wl-copy"], encoded))
+        candidates.append((["xclip", "-selection", "clipboard"], encoded))
+        candidates.append((["xsel", "--clipboard", "--input"], encoded))
+        if not os.getenv("WAYLAND_DISPLAY"):
+            candidates.append((["wl-copy"], encoded))
+
+    for cmd, payload in candidates:
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run(
+                [exe, *cmd[1:]],
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, cmd[0]
+        except Exception:
+            continue
+    return False, ""
 
 
 # ---------------------------------------------------------------------------
@@ -520,8 +642,22 @@ def cmd_init(args: argparse.Namespace) -> None:
     cwd = get_workspace_root()
     global_cfg = load_json_file(GLOBAL_CONFIG_PATH)
 
+    auth_file_raw = (args.auth_file or os.getenv("OLS_AUTH_FILE") or "").strip()
+    auth_file_resolved: Optional[str] = None
+    auth_file_cred: Optional[AuthCredential] = None
+    auth_file_url: Optional[str] = None
+    if auth_file_raw:
+        af_path = Path(auth_file_raw).expanduser().resolve()
+        if not af_path.is_file():
+            raise SystemExit(f"Error: auth file not found: {af_path}")
+        auth_file_cred, auth_file_url = parse_ols_auth_file(str(af_path))
+        if auth_file_cred is None:
+            raise SystemExit(f"Error: no usable token or cookies found in auth file: {af_path}")
+        auth_file_resolved = af_path.as_posix()
+
     url = (
         args.url
+        or auth_file_url
         or os.getenv("OL_COMMENTS_URL")
         or os.getenv("OLS_SERVER_URL")
         or global_cfg.get("url")
@@ -529,14 +665,19 @@ def cmd_init(args: argparse.Namespace) -> None:
     ).strip().rstrip("/")
     token = (
         args.token
-        or os.getenv("OL_COMMENTS_TOKEN")
-        or global_cfg.get("token")
+        or ("" if auth_file_resolved else os.getenv("OL_COMMENTS_TOKEN"))
+        or ("" if auth_file_resolved else global_cfg.get("token"))
         or ""
     ).strip()
-    if not url or not token:
-        raise SystemExit("Both --url and --token are required on first init.")
 
-    cred = AuthCredential("bearer", token)
+    cred: Optional[AuthCredential] = (
+        AuthCredential("bearer", token) if token else auth_file_cred
+    )
+    if not url or cred is None:
+        raise SystemExit(
+            "Provide `--url` + `--token`, OR `--auth-file /path/to/.olauth` on first init."
+        )
+
     resp = api_request(url, cred, "GET", "/projects")
     projects = resp.get("projects") or []
     olsync_dirs, hints = detect_olsync_hints(cwd)
@@ -549,7 +690,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     pid = selected["project_id"]
     pname = selected.get("name") or pid
 
-    save_global_config(url, token)
+    save_global_config(url, token=token or None, auth_file=auth_file_resolved)
 
     if args.out:
         out_str = args.out
@@ -576,16 +717,20 @@ def cmd_init(args: argparse.Namespace) -> None:
             )
             break
 
-    ws_cfg = {
+    ws_cfg: dict[str, Any] = {
         "url": url,
         "project_id": pid,
         "project_name": pname,
         "out": out_str,
     }
+    if auth_file_resolved:
+        ws_cfg["auth_file"] = auth_file_resolved
     ws_file = cwd / WORKSPACE_CONFIG_NAME
     ws_file.write_text(json.dumps(ws_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"Saved global auth : {GLOBAL_CONFIG_PATH.as_posix()}")
+    if auth_file_resolved:
+        print(f"Bound auth file   : {auth_file_resolved}")
     print(f"Bound workspace   : {ws_file.as_posix()}")
     print(f"Project           : {pname} ({pid})")
     print(f"Open comments     : {selected.get('open_count', 0)}")
@@ -594,7 +739,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 
 def cmd_projects(args: argparse.Namespace) -> None:
-    url, cred, _, _ = resolve_credentials(args.url, args.token)
+    url, cred, _, _ = resolve_credentials(args.url, args.token, args.auth_file)
     data = api_request(url, cred, "GET", "/projects")
     projects = data.get("projects") or []
 
@@ -616,7 +761,7 @@ def cmd_projects(args: argparse.Namespace) -> None:
 
 
 def cmd_list(args: argparse.Namespace) -> None:
-    url, cred, _, ws_cfg = resolve_credentials(args.url, args.token)
+    url, cred, _, ws_cfg = resolve_credentials(args.url, args.token, args.auth_file)
     pid, pname = resolve_project_id(url, cred, ws_cfg, args.project)
     qs = urllib.parse.urlencode({"status": args.status})
     data = api_request(url, cred, "GET", f"/projects/{pid}/comments?{qs}")
@@ -651,7 +796,7 @@ def cmd_list(args: argparse.Namespace) -> None:
 
 
 def cmd_pull(args: argparse.Namespace) -> None:
-    url, cred, ws_path, ws_cfg = resolve_credentials(args.url, args.token)
+    url, cred, ws_path, ws_cfg = resolve_credentials(args.url, args.token, args.auth_file)
     pid, pname = resolve_project_id(url, cred, ws_cfg, args.project)
 
     ws_root = get_workspace_root()
@@ -723,11 +868,22 @@ def cmd_pull(args: argparse.Namespace) -> None:
     print(f"Inbox Markdown : {inbox_md_path.resolve().as_posix()}")
     print(f"Inbox JSON     : {(out_dir / 'inbox.json').resolve().as_posix()}")
 
+    if getattr(args, "copy", False):
+        prompt_text = build_agent_prompt(payload, out_dir)
+        ok, tool_name = copy_to_clipboard(prompt_text)
+        if ok:
+            print(f"Copied AI prompt to clipboard via {tool_name}.")
+        else:
+            print("Note: no system clipboard utility found; printing AI prompt below:")
+            print("--- AI PROMPT ---")
+            print(prompt_text)
+            print("--- END AI PROMPT ---")
+
 
 def cmd_resolve(args: argparse.Namespace) -> None:
     if not args.all and not args.ids:
         raise SystemExit("Provide one or more comment IDs (e.g. `c01 c02`) or pass `--all`.")
-    url, cred, _, ws_cfg = resolve_credentials(args.url, args.token)
+    url, cred, _, ws_cfg = resolve_credentials(args.url, args.token, args.auth_file)
     pid, pname = resolve_project_id(url, cred, ws_cfg, args.project)
 
     body = {
@@ -746,8 +902,8 @@ def cmd_resolve(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
-def build_parser() -> argparse.ArgumentParser:
-    prog_name = os.getenv("OL_COMMENTS_PROG") or Path(sys.argv[0]).stem or "ol-comments"
+def build_parser(default_prog: Optional[str] = None) -> argparse.ArgumentParser:
+    prog_name = default_prog or os.getenv("OL_COMMENTS_PROG") or Path(sys.argv[0]).stem or "ol-comments"
     if prog_name == "ol_comments":
         prog_name = "ol-comments"
 
@@ -758,8 +914,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Save credentials and bind current workspace to an Overleaf project.")
-    p_init.add_argument("--url", help="Overleaf base URL (e.g. http://127.0.0.1:8080)")
+    p_init.add_argument("--url", help="Overleaf base URL (auto-read from --auth-file 'server' if omitted)")
     p_init.add_argument("--token", help="Personal CLI Token created in Overleaf Comments panel")
+    p_init.add_argument("--auth-file", help="Path to .olauth / OLS auth JSON file (reuses Overleaf cookies & server)")
     p_init.add_argument("--project", help="Project ID or name (auto-detected from .olsync-state.json if omitted)")
     p_init.add_argument("--out", help="Output directory for inbox.md and images (keep outside ols sync dir)")
     p_init.set_defaults(func=cmd_init)
@@ -767,6 +924,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_proj = sub.add_parser("projects", help="List authorized Overleaf projects and open comment counts.")
     p_proj.add_argument("--url", help="Override Overleaf base URL")
     p_proj.add_argument("--token", help="Override CLI Token")
+    p_proj.add_argument("--auth-file", help="Path to .olauth / OLS auth JSON file")
     p_proj.add_argument("--json", action="store_true", help="Output raw JSON")
     p_proj.set_defaults(func=cmd_projects)
 
@@ -776,6 +934,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--out", help="Override output directory")
     p_pull.add_argument("--url", help="Override Overleaf base URL")
     p_pull.add_argument("--token", help="Override CLI Token")
+    p_pull.add_argument("--auth-file", help="Path to .olauth / OLS auth JSON file")
+    p_pull.add_argument("--copy", action="store_true", help="Copy an AI agent trigger prompt to the system clipboard")
     p_pull.set_defaults(func=cmd_pull)
 
     p_list = sub.add_parser("list", help="List comments for the bound project.")
@@ -783,6 +943,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--project", help="Override project ID or name")
     p_list.add_argument("--url", help="Override Overleaf base URL")
     p_list.add_argument("--token", help="Override CLI Token")
+    p_list.add_argument("--auth-file", help="Path to .olauth / OLS auth JSON file")
     p_list.add_argument("--json", action="store_true", help="Output raw JSON")
     p_list.set_defaults(func=cmd_list)
 
@@ -793,6 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--project", help="Override project ID or name")
     p_res.add_argument("--url", help="Override Overleaf base URL")
     p_res.add_argument("--token", help="Override CLI Token")
+    p_res.add_argument("--auth-file", help="Path to .olauth / OLS auth JSON file")
     p_res.set_defaults(func=cmd_resolve)
 
     return parser
@@ -800,6 +962,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> None:
     parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+def main_ols(argv: Optional[list[str]] = None) -> None:
+    parser = build_parser(default_prog="ols-comments")
     args = parser.parse_args(argv)
     args.func(args)
 
