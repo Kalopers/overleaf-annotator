@@ -177,6 +177,15 @@ def render_inbox_markdown(
 
             lines.append("")
             lines.append(f"**Comment:** {c['comment']}")
+            replies = c.get("replies") or []
+            if replies:
+                lines.append("")
+                lines.append("- **Replies:**")
+                for rep in replies:
+                    rauth = (rep.get("author") or {}).get("name") or "User"
+                    rts = rep.get("created_at") or ""
+                    rbody = " ".join(str(rep.get("body") or "").splitlines()).strip()
+                    lines.append(f"  - *{rauth}* (`{rts}`): {rbody}")
             if c.get("resolution_note"):
                 lines.append("")
                 lines.append(f"**Resolution Note:** {c['resolution_note']}")

@@ -102,3 +102,15 @@ class TokenCreatePayload(BaseModel):
 class PdfPrefetchPayload(BaseModel):
     pdf_url: str = Field(..., min_length=1, max_length=2000)
     build_fingerprint: Optional[str] = Field(default=None, max_length=200)
+
+
+class ReplyCreatePayload(BaseModel):
+    body: str = Field(..., min_length=1, max_length=10000)
+
+    @field_validator("body")
+    @classmethod
+    def strip_body(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("reply body must not be empty")
+        return stripped

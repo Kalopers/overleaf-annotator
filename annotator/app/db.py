@@ -78,6 +78,22 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_comments_project_status
                 ON comments(project_id, status, deleted_at);
 
+            CREATE TABLE IF NOT EXISTS comment_replies (
+                id TEXT PRIMARY KEY,
+                comment_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                body TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_email TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                deleted_at TEXT,
+                FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_replies_project_comment
+                ON comment_replies(project_id, comment_id, deleted_at);
+
             CREATE TABLE IF NOT EXISTS api_tokens (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -89,6 +105,7 @@ def init_db() -> None:
                 user_name TEXT NOT NULL DEFAULT '',
                 scope TEXT NOT NULL DEFAULT 'projects',
                 allowed_project_ids_json TEXT NOT NULL DEFAULT '[]',
+                project_permissions_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
                 last_used_at TEXT,
                 revoked_at TEXT
@@ -98,6 +115,15 @@ def init_db() -> None:
                 ON api_tokens(user_id, revoked_at);
             """
         )
+        # Backward-compatible schema migration for existing SQLite databases
+        tok_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(api_tokens)").fetchall()
+        }
+        if "project_permissions_json" not in tok_cols:
+            conn.execute(
+                "ALTER TABLE api_tokens ADD COLUMN project_permissions_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
 
 @contextmanager
@@ -232,7 +258,57 @@ def _bump_revision_in_conn(conn: sqlite3.Connection, project_id: str) -> int:
     return int(row["revision"]) if row else 1
 
 
-def serialize_comment(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_reply(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "comment_id": row["comment_id"],
+        "body": row["body"],
+        "author": {
+            "id": row["author_id"],
+            "name": row["author_name"],
+            "email": row["author_email"],
+        },
+        "created_at": row["created_at"],
+    }
+
+
+def _load_replies_map(
+    conn: sqlite3.Connection,
+    project_id: str,
+    comment_ids: Optional[list[str]] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    if comment_ids is not None:
+        if not comment_ids:
+            return {}
+        placeholders = ",".join("?" for _ in comment_ids)
+        rows = conn.execute(
+            f"""
+            SELECT * FROM comment_replies
+            WHERE project_id = ? AND deleted_at IS NULL AND comment_id IN ({placeholders})
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            [project_id, *comment_ids],
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM comment_replies
+            WHERE project_id = ? AND deleted_at IS NULL
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (project_id,),
+        ).fetchall()
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        grouped.setdefault(r["comment_id"], []).append(serialize_reply(r))
+    return grouped
+
+
+def serialize_comment(
+    row: sqlite3.Row,
+    replies: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
     pid = row["project_id"]
     bbox = json.loads(row["bbox_json"]) if row["bbox_json"] else None
     highlight_rects = (
@@ -287,6 +363,7 @@ def serialize_comment(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "deleted_at": row["deleted_at"],
+        "replies": replies if replies is not None else [],
     }
 
 
@@ -367,7 +444,8 @@ def list_comments(
             f"SELECT * FROM comments WHERE {where} ORDER BY created_at ASC, short_id ASC",
             params,
         ).fetchall()
-    return [serialize_comment(r) for r in rows]
+        replies_map = _load_replies_map(conn, project_id) if rows else {}
+    return [serialize_comment(r, replies_map.get(r["id"], [])) for r in rows]
 
 
 def find_comment(
@@ -388,7 +466,10 @@ def find_comment(
             """,
             (project_id, ref, ref),
         ).fetchone()
-    return serialize_comment(row) if row else None
+        if not row:
+            return None
+        replies_map = _load_replies_map(conn, project_id, [row["id"]])
+    return serialize_comment(row, replies_map.get(row["id"], []))
 
 
 def update_comment(
@@ -429,7 +510,8 @@ def update_comment(
         conn.execute(f"UPDATE comments SET {', '.join(sets)} WHERE id = ?", params)
         _bump_revision_in_conn(conn, project_id)
         row = conn.execute("SELECT * FROM comments WHERE id = ?", (existing["id"],)).fetchone()
-    return serialize_comment(row) if row else None
+        replies_map = _load_replies_map(conn, project_id, [existing["id"]])
+    return serialize_comment(row, replies_map.get(existing["id"], [])) if row else None
 
 
 def soft_delete_comment(project_id: str, comment_ref: str) -> Optional[dict[str, Any]]:
@@ -444,7 +526,8 @@ def soft_delete_comment(project_id: str, comment_ref: str) -> Optional[dict[str,
         )
         _bump_revision_in_conn(conn, project_id)
         row = conn.execute("SELECT * FROM comments WHERE id = ?", (existing["id"],)).fetchone()
-    return serialize_comment(row) if row else None
+        replies_map = _load_replies_map(conn, project_id, [existing["id"]])
+    return serialize_comment(row, replies_map.get(existing["id"], [])) if row else None
 
 
 def restore_comment(project_id: str, comment_ref: str) -> Optional[dict[str, Any]]:
@@ -459,7 +542,90 @@ def restore_comment(project_id: str, comment_ref: str) -> Optional[dict[str, Any
         )
         _bump_revision_in_conn(conn, project_id)
         row = conn.execute("SELECT * FROM comments WHERE id = ?", (existing["id"],)).fetchone()
-    return serialize_comment(row) if row else None
+        replies_map = _load_replies_map(conn, project_id, [existing["id"]])
+    return serialize_comment(row, replies_map.get(existing["id"], [])) if row else None
+
+
+def insert_reply(
+    project_id: str,
+    comment_ref: str,
+    body: str,
+    author_id: str,
+    author_name: str,
+    author_email: str = "",
+) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+    existing = find_comment(project_id, comment_ref, include_deleted=False)
+    if not existing:
+        return None
+    reply_id = uuid.uuid4().hex
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO comment_replies (
+                id, comment_id, project_id, body,
+                author_id, author_name, author_email, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                reply_id,
+                existing["id"],
+                project_id,
+                body,
+                author_id,
+                author_name,
+                author_email,
+                now,
+            ),
+        )
+        conn.execute(
+            "UPDATE comments SET updated_at = ? WHERE id = ?",
+            (now, existing["id"]),
+        )
+        _bump_revision_in_conn(conn, project_id)
+        reply_row = conn.execute(
+            "SELECT * FROM comment_replies WHERE id = ?", (reply_id,)
+        ).fetchone()
+        comment_row = conn.execute(
+            "SELECT * FROM comments WHERE id = ?", (existing["id"],)
+        ).fetchone()
+        replies_map = _load_replies_map(conn, project_id, [existing["id"]])
+    return (
+        serialize_reply(reply_row),
+        serialize_comment(comment_row, replies_map.get(existing["id"], [])),
+    )
+
+
+def delete_reply(
+    project_id: str,
+    comment_ref: str,
+    reply_id: str,
+) -> Optional[dict[str, Any]]:
+    existing = find_comment(project_id, comment_ref, include_deleted=False)
+    if not existing:
+        return None
+    now = utc_now_iso()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE comment_replies
+            SET deleted_at = ?
+            WHERE id = ? AND comment_id = ? AND project_id = ? AND deleted_at IS NULL
+            """,
+            (now, reply_id, existing["id"], project_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        conn.execute(
+            "UPDATE comments SET updated_at = ? WHERE id = ?",
+            (now, existing["id"]),
+        )
+        _bump_revision_in_conn(conn, project_id)
+        comment_row = conn.execute(
+            "SELECT * FROM comments WHERE id = ?", (existing["id"],)
+        ).fetchone()
+        replies_map = _load_replies_map(conn, project_id, [existing["id"]])
+    return serialize_comment(comment_row, replies_map.get(existing["id"], []))
 
 
 def batch_resolve_comments(
@@ -521,4 +687,5 @@ def batch_resolve_comments(
             f"SELECT * FROM comments WHERE id IN ({placeholders}) ORDER BY created_at ASC, short_id ASC",
             updated_ids,
         ).fetchall()
-    return [serialize_comment(r) for r in rows]
+        replies_map = _load_replies_map(conn, project_id, updated_ids)
+    return [serialize_comment(r, replies_map.get(r["id"], [])) for r in rows]

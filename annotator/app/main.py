@@ -13,9 +13,11 @@ from pydantic import ValidationError
 from .auth import (
     AuthPrincipal,
     authenticate_request,
+    can_write_access_level,
     close_http_client,
     create_api_token,
     fetch_overleaf_user_projects,
+    get_project_access_level,
     list_user_tokens,
     require_cookie_principal,
     require_project_access,
@@ -25,12 +27,14 @@ from .config import MAX_REF_IMAGES, STATIC_DIR
 from .db import (
     allocate_short_id,
     batch_resolve_comments,
+    delete_reply,
     find_comment,
     get_project_comment_counts,
     get_project_names,
     get_project_revision,
     init_db,
     insert_comment,
+    insert_reply,
     list_comments,
     restore_comment,
     soft_delete_comment,
@@ -43,6 +47,7 @@ from .models import (
     CommentCreatePayload,
     CommentUpdatePayload,
     PdfPrefetchPayload,
+    ReplyCreatePayload,
     ResolvePayload,
     TokenCreatePayload,
 )
@@ -134,6 +139,7 @@ async def get_projects(
     pids = sorted(principal.allowed_project_ids or set())
     names = get_project_names(pids)
     counts = get_project_comment_counts(pids)
+    perms = principal.project_permissions or {}
     result = []
     for pid in pids:
         c = counts.get(pid, {})
@@ -141,6 +147,7 @@ async def get_projects(
             {
                 "project_id": pid,
                 "name": names.get(pid) or pid,
+                "access_level": perms.get(pid, "readAndWrite"),
                 "open_count": c.get("open_count", 0),
                 "resolved_count": c.get("resolved_count", 0),
                 "total_count": c.get("total_count", 0),
@@ -174,9 +181,10 @@ async def get_project_comments(
     status: str = Query(default="all", pattern="^(open|resolved|all)$"),
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> Response:
-    pid = await require_project_access(principal, project_id)
+    pid, access_level = await get_project_access_level(principal, project_id)
+    can_write = can_write_access_level(access_level)
     rev = get_project_revision(pid)
-    etag = f'"p-{pid}-r{rev}-{status}"'
+    etag = f'"p-{pid}-r{rev}-{status}-{"rw" if can_write else "ro"}"'
     headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
@@ -190,6 +198,8 @@ async def get_project_comments(
         content={
             "project_id": pid,
             "revision": rev,
+            "access_level": access_level,
+            "can_write": can_write,
             "counts": counts,
             "comments": items,
         },
@@ -203,7 +213,7 @@ async def create_project_comment(
     request: Request,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     content_type = (request.headers.get("content-type") or "").lower()
 
     crop_bytes: Optional[bytes] = None
@@ -364,7 +374,7 @@ async def patch_project_comment(
     payload: CommentUpdatePayload,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     updated = update_comment(
         pid,
         comment_id,
@@ -384,7 +394,7 @@ async def delete_project_comment(
     comment_id: str,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     deleted = soft_delete_comment(pid, comment_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Comment not found")
@@ -397,7 +407,7 @@ async def restore_project_comment(
     comment_id: str,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     restored = restore_comment(pid, comment_id)
     if not restored:
         raise HTTPException(status_code=404, detail="Comment not found")
@@ -411,7 +421,7 @@ async def resolve_project_comment(
     payload: Optional[ResolvePayload] = None,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     note = payload.resolution_note if payload else ""
     updated = update_comment(
         pid,
@@ -431,7 +441,7 @@ async def reopen_project_comment(
     comment_id: str,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     updated = update_comment(
         pid,
         comment_id,
@@ -443,13 +453,49 @@ async def reopen_project_comment(
     return {"comment": updated}
 
 
+@app.post("/api/projects/{project_id}/comments/{comment_id}/replies", status_code=201)
+async def create_comment_reply(
+    project_id: str,
+    comment_id: str,
+    payload: ReplyCreatePayload,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id, require_write=True)
+    result = insert_reply(
+        pid,
+        comment_id,
+        body=payload.body,
+        author_id=principal.user_id,
+        author_name=principal.user_name,
+        author_email=principal.user_email,
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    reply, updated_comment = result
+    return {"reply": reply, "comment": updated_comment}
+
+
+@app.delete("/api/projects/{project_id}/comments/{comment_id}/replies/{reply_id}")
+async def delete_comment_reply(
+    project_id: str,
+    comment_id: str,
+    reply_id: str,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id, require_write=True)
+    updated_comment = delete_reply(pid, comment_id, reply_id)
+    if not updated_comment:
+        raise HTTPException(status_code=404, detail="Reply or comment not found")
+    return {"deleted": True, "reply_id": reply_id, "comment": updated_comment}
+
+
 @app.post("/api/projects/{project_id}/comments/resolve-batch")
 async def resolve_project_comments_batch(
     project_id: str,
     payload: BatchResolvePayload,
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
-    pid = await require_project_access(principal, project_id)
+    pid = await require_project_access(principal, project_id, require_write=True)
     if not payload.all and not payload.ids:
         raise HTTPException(status_code=400, detail="Provide either ids or all=true")
     resolved = batch_resolve_comments(
@@ -558,13 +604,18 @@ async def post_token(
         principal.cookie_header or ""
     )
     accessible_map = {p["project_id"]: p["name"] for p in accessible_projects}
+    level_map = {
+        p["project_id"]: (p.get("access_level") or "readOnly")
+        for p in accessible_projects
+    }
 
     if payload.current_project_id:
         cur_pid = ensure_valid_project_id(payload.current_project_id)
         if cur_pid not in accessible_map:
             # Verify via project entities in case of shared/collaborator project
-            await require_project_access(principal, cur_pid)
+            _, cur_level = await get_project_access_level(principal, cur_pid)
             accessible_map[cur_pid] = payload.current_project_name or cur_pid
+            level_map[cur_pid] = cur_level
             upsert_project(cur_pid, payload.current_project_name)
         elif payload.current_project_name:
             upsert_project(cur_pid, payload.current_project_name)
@@ -589,14 +640,20 @@ async def post_token(
             detail="No accessible projects found to authorize this token",
         )
 
+    token_perms = {pid: level_map.get(pid, "readOnly") for pid in allowed_pids}
     created = create_api_token(
         principal=principal,
         name=payload.name,
         allowed_project_ids=allowed_pids,
         scope=scope,
+        project_permissions=token_perms,
     )
     created["allowed_projects"] = [
-        {"project_id": pid, "name": accessible_map.get(pid) or pid}
+        {
+            "project_id": pid,
+            "name": accessible_map.get(pid) or pid,
+            "access_level": token_perms.get(pid, "readOnly"),
+        }
         for pid in created["allowed_project_ids"]
     ]
     return {"token": created}

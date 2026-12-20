@@ -16,6 +16,11 @@ from .db import get_conn, upsert_project, utc_now_iso
 from .storage import ensure_valid_project_id
 
 PBKDF2_ITERATIONS = 120_000
+WRITE_ACCESS_LEVELS = frozenset({"owner", "readAndWrite", "review"})
+
+
+def can_write_access_level(access_level: Optional[str]) -> bool:
+    return (access_level or "") in WRITE_ACCESS_LEVELS
 
 
 @dataclass
@@ -27,6 +32,7 @@ class AuthPrincipal:
     cookie_header: Optional[str] = None
     token_id: Optional[str] = None
     allowed_project_ids: Optional[set[str]] = None
+    project_permissions: Optional[dict[str, str]] = None
 
 
 class _TTLCache:
@@ -54,6 +60,7 @@ class _TTLCache:
 
 
 _user_cache = _TTLCache(AUTH_CACHE_TTL)
+_user_projects_cache = _TTLCache(AUTH_CACHE_TTL)
 _project_access_cache = _TTLCache(AUTH_CACHE_TTL)
 
 _http_client: Optional[httpx.AsyncClient] = None
@@ -162,12 +169,16 @@ async def fetch_overleaf_user_projects(cookie_header: str) -> list[dict[str, str
 
     projects_raw = payload.get("projects") or []
     projects: list[dict[str, str]] = []
+    level_map: dict[str, str] = {}
+    fp = _cookie_fingerprint(cookie_header)
     for item in projects_raw:
         pid = str(item.get("_id") or item.get("id") or "").strip().lower()
         name = str(item.get("name") or "").strip()
-        access_level = str(item.get("accessLevel") or "").strip()
+        access_level = str(item.get("accessLevel") or "").strip() or "readOnly"
         if pid and len(pid) == 24:
             upsert_project(pid, name)
+            level_map[pid] = access_level
+            _project_access_cache.set(f"{fp}:{pid}", access_level)
             projects.append(
                 {
                     "project_id": pid,
@@ -175,6 +186,7 @@ async def fetch_overleaf_user_projects(cookie_header: str) -> list[dict[str, str
                     "access_level": access_level,
                 }
             )
+    _user_projects_cache.set(fp, level_map)
     return projects
 
 
@@ -210,6 +222,12 @@ def _verify_bearer_token(raw_token: str) -> AuthPrincipal:
         for pid in json.loads(row["allowed_project_ids_json"] or "[]")
         if pid
     }
+    raw_perms = row["project_permissions_json"] if "project_permissions_json" in row.keys() else "{}"
+    project_perms = {
+        str(k).lower(): str(v)
+        for k, v in (json.loads(raw_perms or "{}") or {}).items()
+        if k and v
+    }
     return AuthPrincipal(
         user_id=row["user_id"],
         user_name=row["user_name"] or row["user_email"] or row["user_id"],
@@ -217,6 +235,7 @@ def _verify_bearer_token(raw_token: str) -> AuthPrincipal:
         auth_mode="token",
         token_id=row["id"],
         allowed_project_ids=allowed_ids,
+        project_permissions=project_perms,
     )
 
 
@@ -258,7 +277,7 @@ async def require_cookie_principal(request: Request) -> AuthPrincipal:
     return principal
 
 
-async def require_project_access(principal: AuthPrincipal, project_id: str) -> str:
+async def get_project_access_level(principal: AuthPrincipal, project_id: str) -> tuple[str, str]:
     pid = ensure_valid_project_id(project_id)
 
     if principal.auth_mode == "token":
@@ -267,14 +286,37 @@ async def require_project_access(principal: AuthPrincipal, project_id: str) -> s
                 status_code=403,
                 detail="API token is not authorized for this project",
             )
-        return pid
+        # Legacy tokens created prior to project_permissions_json default to readAndWrite
+        level = (principal.project_permissions or {}).get(pid) or "readAndWrite"
+        return pid, level
 
-    # Cookie auth: verify access against Overleaf's project entities endpoint
     cookie_header = principal.cookie_header or ""
-    cache_key = f"{_cookie_fingerprint(cookie_header)}:{pid}"
-    if _project_access_cache.get(cache_key) is True:
-        return pid
+    fp = _cookie_fingerprint(cookie_header)
+    cache_key = f"{fp}:{pid}"
+    cached_level = _project_access_cache.get(cache_key)
+    if isinstance(cached_level, str) and cached_level:
+        return pid, cached_level
 
+    # 1) Check cached /user/projects map first (authoritative accessLevel)
+    level_map = _user_projects_cache.get(fp)
+    if isinstance(level_map, dict) and pid in level_map:
+        level = level_map[pid]
+        _project_access_cache.set(cache_key, level)
+        return pid, level
+
+    # 2) Refresh /user/projects once to pick up newly created/shared projects & exact accessLevel
+    try:
+        await fetch_overleaf_user_projects(cookie_header)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+    refreshed_map = _user_projects_cache.get(fp)
+    if isinstance(refreshed_map, dict) and pid in refreshed_map:
+        level = refreshed_map[pid]
+        _project_access_cache.set(cache_key, level)
+        return pid, level
+
+    # 3) Fallback: verify link-shared or archived project via /project/{pid}/entities (fail-closed readOnly)
     client = get_http_client()
     try:
         resp = await client.get(
@@ -291,11 +333,22 @@ async def require_project_access(principal: AuthPrincipal, project_id: str) -> s
         ) from exc
 
     if resp.status_code == 200:
-        _project_access_cache.set(cache_key, True)
-        return pid
+        _project_access_cache.set(cache_key, "readOnly")
+        return pid, "readOnly"
     if resp.status_code == 401:
         raise HTTPException(status_code=401, detail="Not authenticated with Overleaf")
     raise HTTPException(status_code=403, detail="No access to this Overleaf project")
+
+
+async def require_project_access(
+    principal: AuthPrincipal,
+    project_id: str,
+    require_write: bool = False,
+) -> str:
+    pid, access_level = await get_project_access_level(principal, project_id)
+    if require_write and not can_write_access_level(access_level):
+        raise HTTPException(status_code=403, detail="Read-only access")
+    return pid
 
 
 def create_api_token(
@@ -303,6 +356,7 @@ def create_api_token(
     name: str,
     allowed_project_ids: list[str],
     scope: str = "projects",
+    project_permissions: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     token_id = secrets.token_hex(6)  # 12 hex chars
     secret = secrets.token_urlsafe(32)
@@ -312,6 +366,10 @@ def create_api_token(
     token_hash = _hash_secret(secret, salt_hex)
     now = utc_now_iso()
     clean_pids = sorted({pid.lower() for pid in allowed_project_ids})
+    clean_perms = {
+        pid: (project_permissions or {}).get(pid, "readAndWrite")
+        for pid in clean_pids
+    }
 
     with get_conn() as conn:
         conn.execute(
@@ -319,8 +377,8 @@ def create_api_token(
             INSERT INTO api_tokens (
                 id, name, token_prefix, salt, token_hash,
                 user_id, user_email, user_name, scope,
-                allowed_project_ids_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                allowed_project_ids_json, project_permissions_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 token_id,
@@ -333,6 +391,7 @@ def create_api_token(
                 principal.user_name,
                 scope,
                 json.dumps(clean_pids),
+                json.dumps(clean_perms),
                 now,
             ),
         )
@@ -344,6 +403,7 @@ def create_api_token(
         "token_prefix": token_prefix,
         "scope": scope,
         "allowed_project_ids": clean_pids,
+        "project_permissions": clean_perms,
         "created_at": now,
     }
 
@@ -353,7 +413,7 @@ def list_user_tokens(user_id: str) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT id, name, token_prefix, scope, allowed_project_ids_json,
-                   created_at, last_used_at, revoked_at
+                   project_permissions_json, created_at, last_used_at, revoked_at
             FROM api_tokens
             WHERE user_id = ? AND revoked_at IS NULL
             ORDER BY created_at DESC, rowid DESC
@@ -367,6 +427,7 @@ def list_user_tokens(user_id: str) -> list[dict[str, Any]]:
             "token_prefix": r["token_prefix"],
             "scope": r["scope"],
             "allowed_project_ids": json.loads(r["allowed_project_ids_json"] or "[]"),
+            "project_permissions": json.loads(r["project_permissions_json"] or "{}"),
             "created_at": r["created_at"],
             "last_used_at": r["last_used_at"],
         }
