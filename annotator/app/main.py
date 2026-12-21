@@ -35,7 +35,9 @@ from .db import (
     init_db,
     insert_comment,
     insert_reply,
+    is_asset_visible_to_user,
     list_comments,
+    publish_private_comments,
     restore_comment,
     soft_delete_comment,
     update_comment,
@@ -43,6 +45,7 @@ from .db import (
 )
 from .export import build_export_payload, build_export_zip_bytes
 from .models import (
+    BatchPublishPayload,
     BatchResolvePayload,
     CommentCreatePayload,
     CommentUpdatePayload,
@@ -120,7 +123,7 @@ async def get_projects(
     if principal.auth_mode == "cookie":
         ol_projects = await fetch_overleaf_user_projects(principal.cookie_header or "")
         pids = [p["project_id"] for p in ol_projects]
-        counts = get_project_comment_counts(pids)
+        counts = get_project_comment_counts(pids, viewer_user_id=principal.user_id)
         result = []
         for p in ol_projects:
             c = counts.get(p["project_id"], {})
@@ -138,7 +141,7 @@ async def get_projects(
 
     pids = sorted(principal.allowed_project_ids or set())
     names = get_project_names(pids)
-    counts = get_project_comment_counts(pids)
+    counts = get_project_comment_counts(pids, viewer_user_id=principal.user_id)
     perms = principal.project_permissions or {}
     result = []
     for pid in pids:
@@ -179,27 +182,41 @@ async def get_project_comments(
     project_id: str,
     request: Request,
     status: str = Query(default="all", pattern="^(open|resolved|all)$"),
+    mine: bool = Query(default=False),
+    visibility: str = Query(default="all", pattern="^(all|public|private)$"),
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> Response:
     pid, access_level = await get_project_access_level(principal, project_id)
     can_write = can_write_access_level(access_level)
     rev = get_project_revision(pid)
-    etag = f'"p-{pid}-r{rev}-{status}-{"rw" if can_write else "ro"}"'
+    etag = f'"p-{pid}-u{principal.user_id}-r{rev}-{status}-{visibility}-m{int(mine)}-{"rw" if can_write else "ro"}"'
     headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
 
-    items = list_comments(pid, status=status, include_deleted=False)
-    counts = get_project_comment_counts([pid]).get(
-        pid, {"open_count": 0, "resolved_count": 0, "total_count": 0}
+    items = list_comments(
+        pid,
+        status=status,
+        include_deleted=False,
+        viewer_user_id=principal.user_id,
+        mine_only=mine,
+        visibility=visibility,
     )
+    counts = get_project_comment_counts(
+        [pid], viewer_user_id=principal.user_id, mine_only=mine
+    ).get(pid, {"open_count": 0, "resolved_count": 0, "private_count": 0, "total_count": 0})
     return JSONResponse(
         content={
             "project_id": pid,
             "revision": rev,
             "access_level": access_level,
             "can_write": can_write,
+            "current_user": {
+                "id": principal.user_id,
+                "name": principal.user_name,
+                "email": principal.user_email,
+            },
             "counts": counts,
             "comments": items,
         },
@@ -337,6 +354,7 @@ async def create_project_comment(
         "author_id": principal.user_id,
         "author_name": principal.user_name,
         "author_email": principal.user_email,
+        "visibility": payload.visibility,
     }
     created = insert_comment(record)
 
@@ -375,14 +393,19 @@ async def patch_project_comment(
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
     pid = await require_project_access(principal, project_id, require_write=True)
-    updated = update_comment(
-        pid,
-        comment_id,
-        comment_text=payload.comment,
-        status=payload.status,
-        resolution_note=payload.resolution_note,
-        actor_name=principal.user_name,
-    )
+    try:
+        updated = update_comment(
+            pid,
+            comment_id,
+            comment_text=payload.comment,
+            status=payload.status,
+            resolution_note=payload.resolution_note,
+            visibility=payload.visibility,
+            actor_name=principal.user_name,
+            viewer_user_id=principal.user_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail="Comment not found")
     return {"comment": updated}
@@ -395,7 +418,7 @@ async def delete_project_comment(
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
     pid = await require_project_access(principal, project_id, require_write=True)
-    deleted = soft_delete_comment(pid, comment_id)
+    deleted = soft_delete_comment(pid, comment_id, viewer_user_id=principal.user_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Comment not found")
     return {"deleted": True, "comment": deleted}
@@ -408,7 +431,7 @@ async def restore_project_comment(
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
     pid = await require_project_access(principal, project_id, require_write=True)
-    restored = restore_comment(pid, comment_id)
+    restored = restore_comment(pid, comment_id, viewer_user_id=principal.user_id)
     if not restored:
         raise HTTPException(status_code=404, detail="Comment not found")
     return {"restored": True, "comment": restored}
@@ -429,6 +452,7 @@ async def resolve_project_comment(
         status="resolved",
         resolution_note=note if note else None,
         actor_name=principal.user_name,
+        viewer_user_id=principal.user_id,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Comment not found")
@@ -447,6 +471,7 @@ async def reopen_project_comment(
         comment_id,
         status="open",
         actor_name=principal.user_name,
+        viewer_user_id=principal.user_id,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Comment not found")
@@ -468,6 +493,7 @@ async def create_comment_reply(
         author_id=principal.user_id,
         author_name=principal.user_name,
         author_email=principal.user_email,
+        viewer_user_id=principal.user_id,
     )
     if not result:
         raise HTTPException(status_code=404, detail="Comment not found")
@@ -483,10 +509,30 @@ async def delete_comment_reply(
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> dict[str, Any]:
     pid = await require_project_access(principal, project_id, require_write=True)
-    updated_comment = delete_reply(pid, comment_id, reply_id)
+    updated_comment = delete_reply(
+        pid, comment_id, reply_id, viewer_user_id=principal.user_id
+    )
     if not updated_comment:
         raise HTTPException(status_code=404, detail="Reply or comment not found")
     return {"deleted": True, "reply_id": reply_id, "comment": updated_comment}
+
+
+@app.post("/api/projects/{project_id}/comments/publish")
+async def publish_project_comments(
+    project_id: str,
+    payload: BatchPublishPayload,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id, require_write=True)
+    if not payload.all_mine and not payload.ids:
+        raise HTTPException(status_code=400, detail="Provide either ids or all_mine=true")
+    published = publish_private_comments(
+        pid,
+        author_id=principal.user_id,
+        refs=payload.ids,
+        publish_all=payload.all_mine,
+    )
+    return {"published_count": len(published), "comments": published}
 
 
 @app.post("/api/projects/{project_id}/comments/resolve-batch")
@@ -504,6 +550,8 @@ async def resolve_project_comments_batch(
         resolve_all=payload.all,
         resolution_note=payload.resolution_note,
         actor_name=principal.user_name,
+        viewer_user_id=principal.user_id,
+        mine_only=payload.mine_only,
     )
     return {"resolved_count": len(resolved), "comments": resolved}
 
@@ -536,6 +584,8 @@ async def get_project_asset(
     principal: AuthPrincipal = Depends(authenticate_request),
 ):
     pid = await require_project_access(principal, project_id)
+    if not is_asset_visible_to_user(pid, filename, principal.user_id):
+        raise HTTPException(status_code=404, detail="Asset not found")
     await await_hd_for_asset(pid, filename)
     asset_path = resolve_asset_path(pid, filename)
     if asset_path is None:
@@ -551,11 +601,20 @@ async def get_project_asset(
 async def export_project_json(
     project_id: str,
     status: str = Query(default="open", pattern="^(open|resolved|all)$"),
+    mine: bool = Query(default=False),
+    visibility: str = Query(default="all", pattern="^(all|public|private)$"),
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> JSONResponse:
     pid = await require_project_access(principal, project_id)
     name = get_project_names([pid]).get(pid) or pid
-    comments = list_comments(pid, status=status, include_deleted=False)
+    comments = list_comments(
+        pid,
+        status=status,
+        include_deleted=False,
+        viewer_user_id=principal.user_id,
+        mine_only=mine,
+        visibility=visibility,
+    )
     payload = build_export_payload(pid, name, comments, status_filter=status)
     return JSONResponse(content=payload)
 
@@ -564,12 +623,21 @@ async def export_project_json(
 async def export_project_zip(
     project_id: str,
     status: str = Query(default="open", pattern="^(open|resolved|all)$"),
+    mine: bool = Query(default=False),
+    visibility: str = Query(default="all", pattern="^(all|public|private)$"),
     principal: AuthPrincipal = Depends(authenticate_request),
 ) -> Response:
     pid = await require_project_access(principal, project_id)
     await await_hd_for_project(pid)
     name = get_project_names([pid]).get(pid) or pid
-    comments = list_comments(pid, status=status, include_deleted=False)
+    comments = list_comments(
+        pid,
+        status=status,
+        include_deleted=False,
+        viewer_user_id=principal.user_id,
+        mine_only=mine,
+        visibility=visibility,
+    )
     zip_bytes = build_export_zip_bytes(pid, name, comments, status_filter=status)
     return Response(
         content=zip_bytes,

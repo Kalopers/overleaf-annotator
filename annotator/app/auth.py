@@ -16,7 +16,8 @@ from .db import get_conn, upsert_project, utc_now_iso
 from .storage import ensure_valid_project_id
 
 PBKDF2_ITERATIONS = 120_000
-WRITE_ACCESS_LEVELS = frozenset({"owner", "readAndWrite", "review"})
+# Overleaf CE /user/projects emits 'readWrite' for invited editors and 'readAndWrite' for token editors
+WRITE_ACCESS_LEVELS = frozenset({"owner", "readWrite", "readAndWrite", "review"})
 
 
 def can_write_access_level(access_level: Optional[str]) -> bool:

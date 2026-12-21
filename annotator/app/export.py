@@ -122,6 +122,8 @@ def render_inbox_markdown(
             lines.append("")
 
             meta_bits = [f"Status: `{c['status']}`"]
+            if c.get("visibility") == "private":
+                meta_bits.append("Visibility: `private`")
             author = c.get("author") or {}
             if author.get("name"):
                 meta_bits.append(f"Author: {author['name']}")

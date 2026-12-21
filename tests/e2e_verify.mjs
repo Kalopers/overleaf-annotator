@@ -175,12 +175,13 @@ async function run() {
 
     log(`Opening project IDE: ${BASE_URL}/project/${projectId}`);
     await page.goto(`${BASE_URL}/project/${projectId}`, { waitUntil: 'domcontentloaded' });
-    await page.evaluate(() => {
+    await page.evaluate((pid) => {
       localStorage.removeItem('ola:boxMode:v1');
       localStorage.removeItem('ola:lang:v1');
       localStorage.removeItem('ola:hideOverlays:v1');
+      localStorage.removeItem(`ola:isolation:v1:${pid}`);
       sessionStorage.removeItem('ola:composerPin:v1');
-    });
+    }, projectId);
 
     await page.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
     await page.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 60000 });
@@ -527,11 +528,19 @@ with Image.open(sys.argv[1]) as im:
     const cropSrcBeforeRedraw = await page.locator('.ola-composer-crop-wrap img').getAttribute('src');
 
     // Redraw a new box on PDF Page 1 while Composer is open & pinned!
-    await page.mouse.move(p1Rect.x + p1Rect.width * 0.22, p1Rect.y + p1Rect.height * 0.24);
+    const p1RectRedraw = await page.locator('.pdfViewer .page[data-page-number="1"]').boundingBox();
+    await page.mouse.move(p1RectRedraw.x + p1RectRedraw.width * 0.22, p1RectRedraw.y + p1RectRedraw.height * 0.24);
     await page.mouse.down();
-    await page.mouse.move(p1Rect.x + p1Rect.width * 0.72, p1Rect.y + p1Rect.height * 0.34, { steps: 8 });
+    await page.mouse.move(p1RectRedraw.x + p1RectRedraw.width * 0.72, p1RectRedraw.y + p1RectRedraw.height * 0.34, { steps: 8 });
     await page.mouse.up();
-    await page.waitForTimeout(200);
+    await page.waitForFunction(
+      (prev) => {
+        const s = document.querySelector('.ola-composer-crop-wrap img')?.getAttribute('src') || '';
+        return Boolean(s && s !== prev);
+      },
+      cropSrcBeforeRedraw,
+      { timeout: 5000 }
+    );
 
     const sameNodeAfterRedraw = await page.evaluate(() => {
       const el = document.querySelector('[data-testid="ola-composer"]');
@@ -1418,6 +1427,467 @@ for p in paths:
     log('Real overleaf-sync 2.0.1 .olauth ("server" key + cookies) & --auth-file persistence verified!');
 
     log('ols-comments OLS_* plugin protocol verified (both token & Overleaf session cookie auth, output safely outside sync dir)!');
+
+    // -----------------------------------------------------------------------
+    // 9. Isolation / Blind Review Mode (Dual-User A/B End-to-End Verification!)
+    // -----------------------------------------------------------------------
+    log('Testing Isolation / Blind Review Mode with dual collaborators (User A + User B)...');
+    // Note: At this point User A has 2 open comments (image_file + tex_selection) and 2 resolved comments.
+    // Reopen A's pdf_region comment (c1) or create a clean public baseline comment on current build, and invite User B as readAndWrite!
+    const collabCtx = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      deviceScaleFactor: 1,
+      locale: 'en-US',
+    });
+    const collabPage = await collabCtx.newPage();
+    await login(collabPage, OUTSIDER_EMAIL, OUTSIDER_PASS);
+    const collabUserId = await collabPage.evaluate(
+      () => document.querySelector('meta[name="ol-user_id"]')?.content || null
+    );
+
+    const rwInvite = await page.evaluate(
+      async ({ pid, email }) => {
+        const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+        const r = await fetch(`/project/${pid}/invite`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Csrf-Token': csrf },
+          body: JSON.stringify({ email, privileges: 'readAndWrite' }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      },
+      { pid: projectId, email: OUTSIDER_EMAIL }
+    );
+    assert.equal(rwInvite.status, 200, `Invite readAndWrite collaborator failed: ${JSON.stringify(rwInvite)}`);
+
+    const isoCleanupIds = [];
+    try {
+      // User B accepts readAndWrite invite and opens the project IDE
+      await collabPage.goto(`${BASE_URL}/project`, { waitUntil: 'networkidle' });
+      const acceptedRw = await collabPage.evaluate(async (pid) => {
+        const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+        let inviteToken = null;
+        const notifMeta = document.querySelector('meta[name="ol-notifications"]')?.content;
+        if (notifMeta) {
+          try {
+            const list = JSON.parse(notifMeta);
+            const hit = (list || []).find((n) => n?.messageOpts?.projectId === pid && n?.messageOpts?.token);
+            if (hit) inviteToken = hit.messageOpts.token;
+          } catch (_) {}
+        }
+        if (!inviteToken) {
+          const link = document.querySelector(`a[href*="/project/${pid}/invite/token/"]`);
+          const m = link?.getAttribute('href')?.match(/\/invite\/token\/([^/?#]+)/);
+          if (m) inviteToken = m[1];
+        }
+        if (!inviteToken) return { ok: false, reason: 'no invite token' };
+        const r = await fetch(`/project/${pid}/invite/token/${inviteToken}/accept`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Csrf-Token': csrf, Accept: 'application/json' },
+          body: JSON.stringify({ token: inviteToken }),
+        });
+        return { ok: r.ok || r.status === 204 || r.status === 302, status: r.status };
+      }, projectId);
+      assert(acceptedRw.ok, `Accept readAndWrite invite failed: ${JSON.stringify(acceptedRw)}`);
+
+      await collabPage.goto(`${BASE_URL}/project/${projectId}`, { waitUntil: 'domcontentloaded' });
+      await collabPage.evaluate((pid) => {
+        localStorage.removeItem(`ola:isolation:v1:${pid}`);
+      }, projectId);
+      await collabPage.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
+      await collabPage.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 45000 });
+      await collabPage.waitForTimeout(800);
+
+      // 9a. Default OFF for both A and B; both identify distinct currentUser.id
+      const stA0 = await page.evaluate(() => window.__overleafAnnotator.getState());
+      const stB0 = await collabPage.evaluate(() => window.__overleafAnnotator.getState());
+      assert.equal(stA0.isolationMode, false, 'Isolation mode must default to OFF for User A');
+      assert.equal(stB0.isolationMode, false, 'Isolation mode must default to OFF for User B');
+      assert(stA0.currentUser?.id && stB0.currentUser?.id, 'Both users must have resolved currentUser.id');
+      assert.notEqual(stA0.currentUser.id, stB0.currentUser.id, 'User A and User B must have distinct user IDs');
+      assert(stA0.commentsEtag.includes(`-u${stA0.currentUser.id}-`), `Expected user-scoped ETag for A, got ${stA0.commentsEtag}`);
+      assert(stB0.commentsEtag.includes(`-u${stB0.currentUser.id}-`), `Expected user-scoped ETag for B, got ${stB0.commentsEtag}`);
+
+      const curBuildFp = stA0.currentBuildFingerprint;
+
+      // User B creates a public PDF region comment (cB1) on Page 1 & replies to A's existing open comment!
+      const aOpenBefore = await page.evaluate(async (pid) => {
+        const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=open`);
+        return (await r.json()).comments || [];
+      }, projectId);
+      const aHistComment = aOpenBefore[0];
+      assert(aHistComment, 'Expected at least 1 existing open comment by User A');
+
+      const bCreated1 = await collabPage.evaluate(
+        async ({ pid, fp, histCid }) => {
+          const r1 = await fetch(`/_annotator/api/projects/${pid}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              target_type: 'pdf_region',
+              comment: 'Collaborator B public comment #1 on Figure 1',
+              project_name: 'Demo Paper',
+              page: 1,
+              build_fingerprint: fp,
+              bbox: { x: 0.14, y: 0.56, w: 0.68, h: 0.18 },
+              visibility: 'public',
+            }),
+          });
+          const d1 = await r1.json();
+          const rRep = await fetch(`/_annotator/api/projects/${pid}/comments/${histCid}/replies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body: 'Collaborator B reply on A historical comment' }),
+          });
+          const dRep = await rRep.json();
+          return { status: r1.status, comment: d1.comment, replyStatus: rRep.status, reply: dRep.reply };
+        },
+        { pid: projectId, fp: curBuildFp, histCid: aHistComment.id }
+      );
+      assert.equal(bCreated1.status, 201);
+      assert.equal(bCreated1.replyStatus, 201);
+      const cB1 = bCreated1.comment;
+      isoCleanupIds.push(cB1.id);
+
+      // Default mode: A refreshes and sees B's comment + B's reply + B's canvas pin!
+      await page.evaluate(() => window.__overleafAnnotator.refreshComments());
+      await page.waitForTimeout(250);
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cB1.id}"]`).count(), 1, 'Normal mode: A must see B comment card');
+      assert.equal(await page.locator(`.pdfViewer .ola-box-pin[data-comment-id="${cB1.id}"]`).count(), 1, 'Normal mode: A must see B PDF box pin');
+      assert.equal(
+        await page.locator(`.ola-card[data-comment-id="${aHistComment.id}"] [data-testid="ola-reply-item"]`).count(),
+        1,
+        'Normal mode: A must see B reply on A historical comment'
+      );
+
+      // 9b. User A enables Isolation Mode -> full inbound hiding (cards, replies, PDF pins, counts, AI prompt, ZIP)!
+      await page.locator('[data-testid="ola-isolation-toggle"]').click();
+      await page.waitForTimeout(250);
+
+      const stAIso = await page.evaluate((pid) => ({
+        state: window.__overleafAnnotator.getState(),
+        lsThis: localStorage.getItem(`ola:isolation:v1:${pid}`),
+        lsOther: localStorage.getItem('ola:isolation:v1:000000000000000000000000'),
+        bannerText: document.querySelector('[data-testid="ola-isolation-banner"]')?.textContent || '',
+        launcherHasIso: document.querySelector('[data-testid="ola-launcher"]')?.classList.contains('ola-isolated'),
+        aiPrompt: window.__overleafAnnotator.buildAiPrompt(),
+      }), projectId);
+      assert.equal(stAIso.state.isolationMode, true);
+      assert.equal(stAIso.lsThis, '1', 'Isolation mode must persist per projectId');
+      assert.equal(stAIso.lsOther, null, 'Other project isolation key must stay untouched');
+      assert.equal(stAIso.launcherHasIso, true, 'Launcher must show .ola-isolated cue');
+      assert(!/\b1\b/.test(stAIso.bannerText) && !/hidden/i.test(stAIso.bannerText), `Banner must NOT leak hidden count: "${stAIso.bannerText}"`);
+      assert(!stAIso.aiPrompt.includes('Collaborator B public comment'), 'buildAiPrompt() must NOT leak B comments in isolation mode');
+      assert(stAIso.aiPrompt.includes('ol-comments pull --mine'), `Isolation AI prompt must include "ol-comments pull --mine": ${stAIso.aiPrompt}`);
+      assert(stAIso.aiPrompt.includes('ol-comments resolve --all --mine'), `Isolation AI prompt must include "ol-comments resolve --all --mine": ${stAIso.aiPrompt}`);
+
+      // Zero visibility of B's card, B's PDF pin, or B's reply!
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cB1.id}"]`).count(), 0, 'Isolation: B card must be hidden');
+      assert.equal(await page.locator(`.pdfViewer .ola-box-pin[data-comment-id="${cB1.id}"]`).count(), 0, 'Isolation: B PDF pin must be hidden');
+      assert.equal(
+        await page.locator(`.ola-card[data-comment-id="${aHistComment.id}"] [data-testid="ola-reply-item"]`).count(),
+        0,
+        'Isolation: B reply on A historical comment must be hidden'
+      );
+      assert.equal(stAIso.state.counts.open_count, aOpenBefore.length, 'Isolation counts must exclude B comments');
+
+      // Check ZIP export with mine=1 excludes B's comment
+      const mineExport = await page.evaluate(async (pid) => {
+        const r = await fetch(`/_annotator/api/projects/${pid}/export?status=open&mine=1`);
+        return r.json();
+      }, projectId);
+      assert(!(mineExport.comments || []).some((c) => c.id === cB1.id), 'export?mine=1 must exclude B comments');
+
+      // Realtime polling silence: B adds cB2 while A is isolated -> A polls -> ZERO visible change, ZERO toast!
+      const bCreated2 = await collabPage.evaluate(
+        async ({ pid, fp }) => {
+          const r = await fetch(`/_annotator/api/projects/${pid}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              target_type: 'pdf_region',
+              comment: 'Collaborator B realtime comment #2 during A isolation',
+              project_name: 'Demo Paper',
+              page: 1,
+              build_fingerprint: fp,
+              bbox: { x: 0.16, y: 0.58, w: 0.64, h: 0.16 },
+              visibility: 'public',
+            }),
+          });
+          return r.json();
+        },
+        { pid: projectId, fp: curBuildFp }
+      );
+      const cB2 = bCreated2.comment;
+      isoCleanupIds.push(cB2.id);
+
+      await page.evaluate(() => {
+        document.querySelectorAll('.ola-toast').forEach((n) => n.remove());
+      });
+      await page.evaluate(() => window.__overleafAnnotator.pollNow());
+      await page.waitForTimeout(200);
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cB2.id}"]`).count(), 0, 'Realtime poll in isolation must NOT reveal cB2');
+      assert.equal(await page.locator(`.pdfViewer .ola-box-pin[data-comment-id="${cB2.id}"]`).count(), 0, 'Realtime poll in isolation must NOT draw cB2 pin');
+      assert.equal(await page.locator('.ola-toast').count(), 0, 'Realtime poll in isolation must NOT show notification toast');
+      log('Inbound isolation hiding + silent realtime polling verified!');
+
+      // 9c. Page Reload Persistence in Isolation Mode (verify persisted across reload BEFORE drawing post-reload overlapping pair!)
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
+      await page.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 45000 });
+      await page.waitForTimeout(800);
+      await page.locator('[data-testid="ola-launcher"]').click();
+      await page.waitForSelector('[data-testid="ola-isolation-banner"]', { timeout: 5000 });
+      assert.equal(await page.evaluate(() => window.__overleafAnnotator.getState().isolationMode), true, 'Isolation mode must persist across reload');
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cB1.id}"]`).count(), 0, 'After reload in isolation, B comment must remain hidden');
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cB2.id}"]`).count(), 0, 'After reload in isolation, B realtime comment must remain hidden');
+
+      // Sync collabPage to the post-reload build & have B create an overlapping public box on Page 1
+      await collabPage.reload({ waitUntil: 'domcontentloaded' });
+      await collabPage.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
+      await collabPage.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 45000 });
+      await collabPage.waitForTimeout(800);
+      const postReloadFpA = await page.evaluate(() => window.__overleafAnnotator.getState().currentBuildFingerprint);
+      const postReloadFpB = await collabPage.evaluate(() => window.__overleafAnnotator.getState().currentBuildFingerprint);
+      const bOverlapRes = await collabPage.evaluate(
+        async ({ pid, fp }) => {
+          const r = await fetch(`/_annotator/api/projects/${pid}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              target_type: 'pdf_region',
+              comment: 'Collaborator B overlapping box on Figure 1',
+              project_name: 'Demo Paper',
+              page: 1,
+              build_fingerprint: fp,
+              bbox: { x: 0.14, y: 0.56, w: 0.68, h: 0.18 },
+              visibility: 'public',
+            }),
+          });
+          return r.json();
+        },
+        { pid: projectId, fp: postReloadFpA || postReloadFpB }
+      );
+      const cBOverlap = bOverlapRes.comment;
+      isoCleanupIds.push(cBOverlap.id);
+
+      // 9d. User A creates a private draft in Isolation Mode (overlapping B's cBOverlap region!) via real UI box draw!
+      await page.evaluate(() => window.__overleafAnnotator.closeDrawer());
+      await page.locator('[data-testid="ola-pdf-box-btn"]').click();
+      await page.waitForSelector('[data-testid="ola-box-banner"]', { timeout: 5000 });
+      const p1IsoRect = await page.locator('.pdfViewer .page[data-page-number="1"]').boundingBox();
+      await page.mouse.move(p1IsoRect.x + p1IsoRect.width * 0.14, p1IsoRect.y + p1IsoRect.height * 0.56);
+      await page.mouse.down();
+      await page.mouse.move(p1IsoRect.x + p1IsoRect.width * 0.82, p1IsoRect.y + p1IsoRect.height * 0.74, { steps: 8 });
+      await page.mouse.up();
+      await page.waitForSelector('[data-testid="ola-composer"]', { timeout: 5000 });
+
+      // Verify Composer visibility toggle defaults to Private draft in isolation mode
+      const visPill = page.locator('[data-testid="ola-composer-vis-toggle"]');
+      assert.equal(await visPill.isVisible(), true, 'Composer visibility pill must be visible in isolation mode');
+      assert.equal(await visPill.evaluate((el) => el.classList.contains('ola-vis-private')), true, 'Composer must default to private draft in isolation mode');
+
+      await page.locator('[data-testid="ola-composer-textarea"]').fill('Author A private blind-review draft on Figure 1');
+      await page.locator('[data-testid="ola-composer-submit"]').click();
+      await page.waitForSelector('[data-testid="ola-composer"]', { state: 'detached', timeout: 3000 });
+      await page.evaluate(() => window.__overleafAnnotator.waitForPending());
+      await page.locator('[data-testid="ola-pdf-box-btn"]').click(); // exit forced box mode
+      await page.waitForTimeout(200);
+
+      const aAfterPriv = await page.evaluate(async (pid) => {
+        const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=open&visibility=private`);
+        return r.json();
+      }, projectId);
+      const cAPriv = (aAfterPriv.comments || []).find((c) => c.comment.includes('Author A private blind-review draft'));
+      assert(cAPriv && cAPriv.visibility === 'private', `Expected private draft persisted in DB, got ${JSON.stringify(aAfterPriv.comments)}`);
+      isoCleanupIds.push(cAPriv.id);
+
+      // Strict Server-Side Privacy Enforcement for User B!
+      const bPrivacyAudit = await collabPage.evaluate(
+        async ({ pid, privCid, privCropUrl }) => {
+          const rComments = await fetch(`/_annotator/api/projects/${pid}/comments?status=all`);
+          const dComments = await rComments.json();
+          const rProjects = await fetch('/_annotator/api/projects');
+          const dProjects = await rProjects.json();
+          const rExport = await fetch(`/_annotator/api/projects/${pid}/export?status=all`);
+          const dExport = await rExport.json();
+          const rPatch = await fetch(`/_annotator/api/projects/${pid}/comments/${privCid}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ comment: 'Hijack attempt' }),
+          });
+          const rDel = await fetch(`/_annotator/api/projects/${pid}/comments/${privCid}`, { method: 'DELETE' });
+          const rAsset = privCropUrl ? await fetch(privCropUrl) : { status: 404 };
+          // Also try changing visibility on A's PUBLIC comment -> must be 403!
+          const aPublic = (dComments.comments || []).find((c) => c.author?.id !== dComments.current_user?.id);
+          const rVisFlip = aPublic
+            ? await fetch(`/_annotator/api/projects/${pid}/comments/${aPublic.id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ visibility: 'private' }),
+              })
+            : { status: 403 };
+          return {
+            inComments: (dComments.comments || []).some((c) => c.id === privCid),
+            inExport: (dExport.comments || []).some((c) => c.id === privCid),
+            projOpenCount: (dProjects.projects || []).find((p) => p.project_id === pid)?.open_count,
+            expectedBOpenCount: (dComments.comments || []).filter((c) => c.status === 'open').length,
+            patchStatus: rPatch.status,
+            delStatus: rDel.status,
+            assetStatus: rAsset.status,
+            visFlipStatus: rVisFlip.status,
+          };
+        },
+        { pid: projectId, privCid: cAPriv.id, privCropUrl: cAPriv.crop_url }
+      );
+      log(`Server-side privacy audit (User B vs A's private draft): ${JSON.stringify(bPrivacyAudit)}`);
+      assert.equal(bPrivacyAudit.inComments, false, 'B must NOT receive A private draft in /comments');
+      assert.equal(bPrivacyAudit.inExport, false, 'B must NOT receive A private draft in /export');
+      assert.equal(bPrivacyAudit.projOpenCount, bPrivacyAudit.expectedBOpenCount, '/projects count must NOT leak A private draft');
+      assert.equal(bPrivacyAudit.patchStatus, 404, 'B PATCH on A private draft must return 404');
+      assert.equal(bPrivacyAudit.delStatus, 404, 'B DELETE on A private draft must return 404');
+      assert.equal(bPrivacyAudit.assetStatus, 404, 'B GET on A private draft crop asset must return 404');
+      assert.equal(bPrivacyAudit.visFlipStatus, 403, 'Non-author visibility flip on public comment must return 403');
+
+      // Verify CLI `--mine` & `--visibility` flags!
+      const cliPrivList = JSON.parse(runCli(['list', '--mine', '--visibility', 'private', '--json']));
+      assert.equal((cliPrivList.comments || []).length, 1, 'CLI --mine --visibility private should return 1 private draft');
+      assert.equal(cliPrivList.comments[0].id, cAPriv.id);
+      const cliPubList = JSON.parse(runCli(['list', '--visibility', 'public', '--json']));
+      assert(!(cliPubList.comments || []).some((c) => c.id === cAPriv.id), 'CLI --visibility public must exclude private draft');
+
+      // Open drawer & confirm Private badge is rendered
+      await page.locator('[data-testid="ola-launcher"]').click();
+      await page.waitForSelector(`.ola-card[data-comment-id="${cAPriv.id}"] [data-testid="ola-private-chip"]`, { timeout: 5000 });
+
+      // 9e. Resolve All in Isolation Mode must NOT resolve B's comments!
+      await page.locator('[data-testid="ola-resolve-all-btn"]').click();
+      await page.waitForTimeout(400);
+      const bStatusAfterAResolveAll = await collabPage.evaluate(async ({ pid, b1, b2, b3 }) => {
+        const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=all`);
+        const d = await r.json();
+        return {
+          b1: (d.comments || []).find((c) => c.id === b1)?.status,
+          b2: (d.comments || []).find((c) => c.id === b2)?.status,
+          b3: (d.comments || []).find((c) => c.id === b3)?.status,
+        };
+      }, { pid: projectId, b1: cB1.id, b2: cB2.id, b3: cBOverlap.id });
+      assert.equal(bStatusAfterAResolveAll.b1, 'open', 'A Resolve All in isolation must NOT resolve B comment cB1');
+      assert.equal(bStatusAfterAResolveAll.b2, 'open', 'A Resolve All in isolation must NOT resolve B comment cB2');
+      assert.equal(bStatusAfterAResolveAll.b3, 'open', 'A Resolve All in isolation must NOT resolve B comment cBOverlap');
+      // Reopen A's private draft & baseline open comments, then also verify CLI `resolve --all --mine` leaves B untouched!
+      await page.evaluate(async ({ pid, ids }) => {
+        for (const id of ids) {
+          await fetch(`/_annotator/api/projects/${pid}/comments/${id}/reopen`, { method: 'POST' });
+        }
+        await window.__overleafAnnotator.refreshComments();
+      }, { pid: projectId, ids: [cAPriv.id, ...aOpenBefore.map((c) => c.id)] });
+      await page.waitForTimeout(200);
+
+      runCli(['resolve', '--all', '--mine', '--note', 'CLI mine resolve check']);
+      const bStatusAfterCliMineResolve = await collabPage.evaluate(async ({ pid, b1, b2, b3 }) => {
+        const r = await fetch(`/_annotator/api/projects/${pid}/comments?status=all`);
+        const d = await r.json();
+        return {
+          b1: (d.comments || []).find((c) => c.id === b1)?.status,
+          b2: (d.comments || []).find((c) => c.id === b2)?.status,
+          b3: (d.comments || []).find((c) => c.id === b3)?.status,
+        };
+      }, { pid: projectId, b1: cB1.id, b2: cB2.id, b3: cBOverlap.id });
+      assert.equal(bStatusAfterCliMineResolve.b1, 'open', 'CLI resolve --all --mine must NOT resolve B comment cB1');
+      assert.equal(bStatusAfterCliMineResolve.b2, 'open', 'CLI resolve --all --mine must NOT resolve B comment cB2');
+      assert.equal(bStatusAfterCliMineResolve.b3, 'open', 'CLI resolve --all --mine must NOT resolve B comment cBOverlap');
+
+      // Reopen A's private draft & baseline open comments so we can verify merged overlapping PDF boxes!
+      await page.evaluate(async ({ pid, ids }) => {
+        for (const id of ids) {
+          await fetch(`/_annotator/api/projects/${pid}/comments/${id}/reopen`, { method: 'POST' });
+        }
+        await window.__overleafAnnotator.refreshComments();
+      }, { pid: projectId, ids: [cAPriv.id, ...aOpenBefore.map((c) => c.id)] });
+      await page.waitForTimeout(250);
+      log('Reload persistence + Resolve All (UI & CLI --mine) safety in isolation mode verified!');
+
+      // 9f. Exit Isolation Merge Flow: (1) Keep Private & Exit -> (2) Re-enter -> Publish All & Exit!
+      await page.locator('[data-testid="ola-isolation-exit-btn"]').click();
+      await page.waitForSelector('[data-testid="ola-isolation-exit-modal"]', { timeout: 3000 });
+      await page.locator('[data-testid="ola-keep-private-exit-btn"]').click();
+      await page.waitForTimeout(300);
+
+      assert.equal(await page.evaluate(() => window.__overleafAnnotator.getState().isolationMode), false);
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cBOverlap.id}"]`).count(), 1, 'Keep-private exit must reveal B comments');
+      assert.equal(await page.locator('[data-testid="ola-private-bar"]').count(), 1, 'Keep-private exit must show remaining private drafts bar');
+      assert.equal(await page.locator(`.ola-card[data-comment-id="${cAPriv.id}"] [data-testid="ola-private-chip"]`).count(), 1, 'Private draft stays private after keep-private exit');
+
+      // Re-enter isolation, then click Exit -> "Publish all & exit"!
+      await page.locator('[data-testid="ola-isolation-toggle"]').click();
+      await page.waitForSelector('[data-testid="ola-isolation-banner"]', { timeout: 3000 });
+      await page.locator('[data-testid="ola-isolation-exit-btn"]').click();
+      await page.waitForSelector('[data-testid="ola-isolation-exit-modal"]', { timeout: 3000 });
+      await page.locator('[data-testid="ola-publish-and-exit-btn"]').click();
+      await page.waitForSelector('[data-testid="ola-isolation-banner"]', { state: 'detached', timeout: 5000 });
+      await page.waitForTimeout(350);
+
+      const stAfterPublish = await page.evaluate(() => ({
+        state: window.__overleafAnnotator.getState(),
+        normalPrompt: window.__overleafAnnotator.buildAiPrompt(),
+      }));
+      assert.equal(stAfterPublish.state.isolationMode, false);
+      assert.equal(stAfterPublish.state.myPrivateCount, 0, 'Publish all & exit must publish all private drafts');
+      assert(
+        stAfterPublish.normalPrompt.includes('`ol-comments pull`') && !stAfterPublish.normalPrompt.includes('--mine'),
+        `Normal mode AI prompt must NOT include --mine: ${stAfterPublish.normalPrompt}`
+      );
+
+      // User B polls (5s ETag path) and IMMEDIATELY sees A's newly published comment!
+      const bPollRes = await collabPage.evaluate(() => window.__overleafAnnotator.pollNow());
+      await collabPage.waitForTimeout(300);
+      const bSeesPublished = await collabPage.evaluate((cid) => {
+        window.__overleafAnnotator.openDrawer();
+        return {
+          inDrawer: document.querySelectorAll(`.ola-card[data-comment-id="${cid}"]`).length,
+          pinCount: document.querySelectorAll(`.pdfViewer .ola-box-pin[data-comment-id="${cid}"]`).length,
+        };
+      }, cAPriv.id);
+      log(`User B after A Publish-All poll (${bPollRes}): ${JSON.stringify(bSeesPublished)}`);
+      assert.equal(bSeesPublished.inDrawer, 1, 'User B must see A published comment card after pollNow()');
+
+      // Verify overlapping merged boxes (cBOverlap + cAPriv on identical Page 1 region) have non-overlapping tags & clickable pins!
+      const mergedOverlap = await page.evaluate(({ idA, idB }) => {
+        const pA = document.querySelector(`.pdfViewer .ola-box-pin[data-comment-id="${idA}"]`);
+        const pB = document.querySelector(`.pdfViewer .ola-box-pin[data-comment-id="${idB}"]`);
+        if (!pA || !pB) return null;
+        const tA = pA.querySelector('.ola-box-tag').getBoundingClientRect();
+        const tB = pB.querySelector('.ola-box-tag').getBoundingClientRect();
+        const overlap = !(tA.right <= tB.left || tB.right <= tA.left || tA.bottom <= tB.top || tB.bottom <= tA.top);
+        return {
+          posA: pA.querySelector('.ola-box-tag').dataset.tagPos,
+          posB: pB.querySelector('.ola-box-tag').dataset.tagPos,
+          tagsOverlap: overlap,
+        };
+      }, { idA: cAPriv.id, idB: cBOverlap.id });
+      log(`Merged overlapping boxes (A + B identical region): ${JSON.stringify(mergedOverlap)}`);
+      assert(mergedOverlap && mergedOverlap.tagsOverlap === false, `Merged overlapping box tags must NOT overlap: ${JSON.stringify(mergedOverlap)}`);
+      log('Exit Isolation (Keep-Private + Publish-All) + B live sync + Merged overlapping boxes verified!');
+    } finally {
+      // Clean up temporary isolation test comments, B's reply, and remove B collaborator
+      await page.evaluate(
+        async ({ pid, cids, uid, invId }) => {
+          for (const cid of cids) {
+            await fetch(`/_annotator/api/projects/${pid}/comments/${cid}`, { method: 'DELETE' });
+          }
+          const csrf = document.querySelector('meta[name="ol-csrfToken"]')?.content || '';
+          if (uid) {
+            await fetch(`/project/${pid}/users/${uid}`, { method: 'DELETE', headers: { 'X-Csrf-Token': csrf } });
+          }
+          if (invId) {
+            await fetch(`/project/${pid}/invite/${invId}`, { method: 'DELETE', headers: { 'X-Csrf-Token': csrf } });
+          }
+          localStorage.removeItem(`ola:isolation:v1:${pid}`);
+        },
+        { pid: projectId, cids: isoCleanupIds, uid: collabUserId, invId: rwInvite.body?.invite?._id || null }
+      );
+      await collabCtx.close();
+    }
 
     // Final CSP & console error check before closing reviewer context
     const finalCsp = await page.evaluate(() => window.__cspViolations || []);

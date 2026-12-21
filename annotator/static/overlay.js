@@ -9,6 +9,7 @@
   const COMPOSER_PIN_STORAGE_KEY = 'ola:composerPin:v1';
   const LANG_STORAGE_KEY = 'ola:lang:v1';
   const HIDE_OVERLAYS_STORAGE_KEY = 'ola:hideOverlays:v1';
+  const ISOLATION_STORAGE_PREFIX = 'ola:isolation:v1:';
   const REF_MAX_SIDE = 1600;
   const SMART_DRAG_THRESHOLD_PX = 8;
   const PIN_DRAG_PASSTHROUGH_PX = 6;
@@ -137,9 +138,32 @@
       resolveAllBtn: 'Resolve All',
       noOpenToResolve: 'No open comments to resolve',
       batchResolvedToast: 'Marked {n} comment(s) resolved',
-      aiPromptLine1: 'Please run `ol-comments pull` to fetch the {n} open comment(s) for Overleaf project "{name}" (including inbox.md and crops/context/refs images).',
-      aiPromptLine2: 'Inspect inbox.md together with every crop and context image, update the local LaTeX source/figures accordingly, and then run `ol-comments resolve --all --note "Updated and synced"` to mark them resolved.',
+      aiPromptLine1: 'Please run `{pullCmd}` to fetch the {n} open comment(s) for Overleaf project "{name}" (including inbox.md and crops/context/refs images).',
+      aiPromptLine2: 'Inspect inbox.md together with every crop and context image, update the local LaTeX source/figures accordingly, and then run `{resolveCmd}` to mark them resolved.',
+      aiPromptResolveNote: 'Updated and synced',
       aiPromptOverview: '\nCurrent open comments:\n',
+      isolationToggleOnTitle: 'Isolation mode ON (click to exit blind review)',
+      isolationToggleOffTitle: 'Isolation mode: view only your own comments; new comments default to private drafts',
+      isolationUnavailableTitle: 'Unable to identify current user — isolation mode unavailable',
+      isolationLauncherTag: 'Blind',
+      isolationBannerText: 'Isolation mode · Own comments only, new default private',
+      isolationPublishAllBtn: 'Publish all ({n})',
+      isolationExitBtn: 'Exit',
+      isolationEnteredToast: 'Isolation mode enabled — showing only your comments',
+      isolationExitedToast: 'Exited isolation mode — showing all comments',
+      isolationExitPrompt: 'You have {n} private comment(s) from this session. Publish all to collaborators?',
+      isolationPublishAndExitBtn: 'Publish all & exit',
+      isolationKeepPrivateExitBtn: 'Keep private & exit',
+      privateBadge: 'Private',
+      publishSingleTitle: 'Publish to collaborators',
+      publishedSingleToast: 'Published {id} to collaborators',
+      publishedBatchToast: 'Published {n} private comment(s) to collaborators',
+      composerVisPrivate: 'Private draft',
+      composerVisPublic: 'Public',
+      composerVisToggleTitle: 'Click to switch visibility for this comment (Private draft / Public)',
+      privateBarText: 'You have {n} private comment(s) visible only to you',
+      emptyOpenIsolated: 'No open comments from you in isolation mode yet.',
+      emptyResolvedIsolated: 'No resolved comments from you in isolation mode yet.',
     },
     zh: {
       justNow: '刚刚',
@@ -260,9 +284,32 @@
       resolveAllBtn: '全部标为已解决',
       noOpenToResolve: '当前没有未解决批注',
       batchResolvedToast: '已将 {n} 条批注标为已解决',
-      aiPromptLine1: '请运行 `ol-comments pull` 拉取 Overleaf 项目「{name}」当前 {n} 条未解决批注（包含 inbox.md 以及 crops / context / refs 图片）。',
-      aiPromptLine2: '请先通读 inbox.md 并查看对应的局部裁剪图与定位上下文图，按批注修改本地 LaTeX 源码/图片并确认无误后，再运行 `ol-comments resolve --all --note "已修改并同步"` 回写状态。',
+      aiPromptLine1: '请运行 `{pullCmd}` 拉取 Overleaf 项目「{name}」当前 {n} 条未解决批注（包含 inbox.md 以及 crops / context / refs 图片）。',
+      aiPromptLine2: '请先通读 inbox.md 并查看对应的局部裁剪图与定位上下文图，按批注修改本地 LaTeX 源码/图片并确认无误后，再运行 `{resolveCmd}` 回写状态。',
+      aiPromptResolveNote: '已修改并同步',
       aiPromptOverview: '\n当前批注概览：\n',
+      isolationToggleOnTitle: '已开启隔离模式（点击退出独立审阅）',
+      isolationToggleOffTitle: '隔离模式：仅看自己，新建默认私密草稿',
+      isolationUnavailableTitle: '无法识别当前登录用户，暂不可开启隔离模式',
+      isolationLauncherTag: '隔离',
+      isolationBannerText: '隔离模式中 · 仅看自己，新建默认私密',
+      isolationPublishAllBtn: '公开全部 ({n})',
+      isolationExitBtn: '退出',
+      isolationEnteredToast: '已开启隔离模式 · 仅显示我的批注',
+      isolationExitedToast: '已退出隔离模式 · 恢复协作视图',
+      isolationExitPrompt: '本次隔离期间有 {n} 条仅自己可见的批注，是否全部公开给协作者？',
+      isolationPublishAndExitBtn: '全部公开并退出',
+      isolationKeepPrivateExitBtn: '保持私密，仅退出隔离',
+      privateBadge: '仅自己可见',
+      publishSingleTitle: '公开给协作者',
+      publishedSingleToast: '已公开批注 {id}',
+      publishedBatchToast: '已公开 {n} 条私密批注',
+      composerVisPrivate: '私密草稿',
+      composerVisPublic: '公开',
+      composerVisToggleTitle: '点击切换本条批注可见性（私密草稿 / 公开）',
+      privateBarText: '你有 {n} 条仅自己可见的私密批注',
+      emptyOpenIsolated: '隔离模式中，你还没有待处理批注。',
+      emptyResolvedIsolated: '隔离模式中，你还没有已解决批注。',
     },
   };
 
@@ -289,6 +336,20 @@
   function savePersistedOverlaysHidden(hidden) {
     try {
       window.localStorage.setItem(HIDE_OVERLAYS_STORAGE_KEY, hidden ? '1' : '0');
+    } catch (_) {}
+  }
+
+  function loadPersistedIsolationMode(pid) {
+    try {
+      return window.localStorage.getItem(`${ISOLATION_STORAGE_PREFIX}${pid}`) === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function savePersistedIsolationMode(pid, enabled) {
+    try {
+      window.localStorage.setItem(`${ISOLATION_STORAGE_PREFIX}${pid}`, enabled ? '1' : '0');
     } catch (_) {}
   }
 
@@ -381,10 +442,13 @@
     projectName: detectProjectName(),
     lang: detectInitialLang(),
     overlaysHidden: loadPersistedOverlaysHidden(),
+    isolationMode: loadPersistedIsolationMode(projectId),
+    exitModalOpen: false,
+    currentUser: null,
     accessLevel: 'owner',
     canWrite: true,
     comments: [],
-    counts: { open_count: 0, resolved_count: 0, total_count: 0 },
+    counts: { open_count: 0, resolved_count: 0, total_count: 0, my_private_count: 0 },
     entities: [],
     boxMode: loadPersistedBoxMode(),
     drawerOpen: false,
@@ -416,6 +480,7 @@
     commentsEtag: null,
     commentsRevision: 0,
     syncInFlight: false,
+    lastSyncOrMutationAt: 0,
     dblClickTimestamp: 0,
     pdfSelectionTimer: null,
     pendingUploads: new Set(),
@@ -619,6 +684,8 @@
     eye: () => svgIcon(['M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z', 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z']),
     eyeOff: () => svgIcon(['M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94', 'M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19', 'M14.12 14.12a3 3 0 1 1-4.24-4.24', 'M1 1l22 22']),
     reply: () => svgIcon(['M9 17l-5-5 5-5', 'M20 18v-2a4 4 0 0 0-4-4H4']),
+    shield: () => svgIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z']),
+    globe: () => svgIcon(['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'M2 12h20', 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z']),
   };
 
   function clamp(v, min, max) {
@@ -653,19 +720,46 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Local State Sync Helpers (Optimistic UI — Zero Unnecessary Full Refetches)
+  // Isolation / Visibility Helpers & Local State Sync
   // ---------------------------------------------------------------------------
+  function isOwnComment(c) {
+    if (!c) return false;
+    if (c._optimistic) return true;
+    const uid = state.currentUser && state.currentUser.id;
+    return Boolean(uid && c.author && c.author.id && String(c.author.id) === String(uid));
+  }
+
+  function getVisibleComments() {
+    if (!state.isolationMode) return state.comments;
+    if (!state.currentUser || !state.currentUser.id) return [];
+    return state.comments.filter(isOwnComment);
+  }
+
+  function getMyPrivateComments() {
+    return state.comments.filter((c) => isOwnComment(c) && c.visibility === 'private');
+  }
+
+  function getVisibleReplies(c) {
+    const raw = Array.isArray(c && c.replies) ? c.replies : [];
+    if (!state.isolationMode) return raw;
+    const uid = state.currentUser && state.currentUser.id;
+    if (!uid) return [];
+    return raw.filter((rep) => Boolean(rep && rep.author && rep.author.id && String(rep.author.id) === String(uid)));
+  }
+
   function recomputeCounts() {
+    const visible = getVisibleComments();
     let open = 0;
     let resolved = 0;
-    for (const c of state.comments) {
+    for (const c of visible) {
       if (c.status === 'resolved') resolved += 1;
       else open += 1;
     }
     state.counts = {
       open_count: open,
       resolved_count: resolved,
-      total_count: state.comments.length,
+      total_count: visible.length,
+      my_private_count: getMyPrivateComments().length,
     };
   }
 
@@ -674,7 +768,9 @@
     updateLauncherBadge();
     renderAllPdfPageLayers();
     renderImageOverlayBoxes();
+    renderIsolationControls();
     if (state.drawerOpen && !state.tokenPanelOpen) {
+      renderIsolationBanner();
       renderDrawerFilters();
       renderDrawerBody();
     }
@@ -682,6 +778,7 @@
 
   function upsertLocalComment(comment, replaceId = null) {
     if (!comment) return;
+    state.lastSyncOrMutationAt = Date.now();
     if (!comment._optimistic) state.commentsEtag = null;
     if (replaceId) {
       const idx = state.comments.findIndex((c) => c.id === replaceId);
@@ -782,6 +879,9 @@
 
       if (nextEtag) state.commentsEtag = nextEtag;
       if (typeof data.revision === 'number') state.commentsRevision = data.revision;
+      if (data.current_user && data.current_user.id) {
+        state.currentUser = data.current_user;
+      }
       if (typeof data.access_level === 'string') state.accessLevel = data.access_level;
       if (typeof data.can_write === 'boolean') {
         state.canWrite = data.can_write;
@@ -797,6 +897,7 @@
       return 'error';
     } finally {
       state.syncInFlight = false;
+      state.lastSyncOrMutationAt = Date.now();
     }
   }
 
@@ -1504,6 +1605,28 @@
       dataset: { testid: 'ola-composer-submit' },
     });
 
+    let draftVisibility = state.isolationMode ? 'private' : 'public';
+    const visPillBtn = el('button', {
+      type: 'button',
+      className: `ola-composer-vis-pill${draftVisibility === 'private' ? ' ola-vis-private' : ''}`,
+      dataset: { testid: 'ola-composer-vis-toggle' },
+      title: t('composerVisToggleTitle'),
+      text: draftVisibility === 'private' ? t('composerVisPrivate') : t('composerVisPublic'),
+      style: { display: state.isolationMode ? 'inline-flex' : 'none' },
+      onClick: () => {
+        draftVisibility = draftVisibility === 'private' ? 'public' : 'private';
+        updateVisPillUI();
+      },
+    });
+
+    function updateVisPillUI() {
+      const isPriv = draftVisibility === 'private';
+      visPillBtn.classList.toggle('ola-vis-private', isPriv);
+      visPillBtn.textContent = isPriv ? t('composerVisPrivate') : t('composerVisPublic');
+      visPillBtn.title = t('composerVisToggleTitle');
+      visPillBtn.style.display = state.isolationMode || isPriv ? 'inline-flex' : 'none';
+    }
+
     function applySpecInPlace(nextSpec, isInitial = false) {
       specVersion += 1;
       const myVersion = specVersion;
@@ -1520,6 +1643,8 @@
       currentSpec = nextSpec;
       isIdle = false;
       submitting = false;
+      draftVisibility = state.isolationMode ? 'private' : 'public';
+      updateVisPillUI();
       synctexResult = null;
       pendingCropPromise = null;
       contextPromise = null;
@@ -1654,6 +1779,7 @@
       const retainedUrls = stayPinnedOpen
         ? [submitCropUrl, ...snapshotRefs.map((r) => r.previewUrl)].filter(Boolean)
         : [...objectUrls];
+      const submitVisibility = draftVisibility === 'private' ? 'private' : 'public';
       const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       const optimisticComment = {
@@ -1681,9 +1807,15 @@
         context_url: null,
         ref_images: snapshotRefs.map((r) => ({ filename: 'pending', url: r.previewUrl })),
         comment: text,
-        author: { id: '', name: t('savingAuthor'), email: '' },
+        author: {
+          id: (state.currentUser && state.currentUser.id) || '',
+          name: t('savingAuthor'),
+          email: (state.currentUser && state.currentUser.email) || '',
+        },
+        visibility: submitVisibility,
         status: 'open',
         resolution_note: '',
+        replies: [],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
         _optimistic: true,
@@ -1731,6 +1863,7 @@
             target_type: submitSpec.targetType,
             comment: text,
             project_name: state.projectName,
+            visibility: submitVisibility,
             page: submitSpec.page || null,
             build_fingerprint:
               submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'pdf_text'
@@ -1964,7 +2097,7 @@
       el(
         'div',
         { className: 'ola-composer-footer' },
-        el('div', { className: 'ola-btn-row' }, addRefBtn, composerHintEl),
+        el('div', { className: 'ola-btn-row' }, addRefBtn, visPillBtn, composerHintEl),
         el('div', { className: 'ola-btn-row' }, composerCancelBtn, submitBtn)
       )
     );
@@ -1980,11 +2113,16 @@
         return isIdle;
       },
       setSpec: (nextSpec) => applySpecInPlace(nextSpec, false),
+      syncIsolationVisibility: () => {
+        draftVisibility = state.isolationMode ? 'private' : 'public';
+        updateVisPillUI();
+      },
       refreshLanguage: () => {
         titleTextEl.textContent = formatComposerTitle(currentSpec);
         composerHeaderEl.title = t('dragHeaderTitle');
         composerCloseBtn.title = t('closeEscTitle');
         updatePinButtonUI();
+        updateVisPillUI();
         addRefBtn.title = t('addRefTitle');
         composerHintEl.textContent = t('composerHint');
         composerCancelBtn.textContent = t('cancel');
@@ -2408,6 +2546,8 @@
     const activeId = state.spotlightCommentId || state.flashingCommentId;
     const isSpot = Boolean(activeId && activeId === c.id);
 
+    const isPrivate = c.visibility === 'private';
+
     const tagEl = el('div', {
       className: 'ola-box-tag ola-tag-tl',
       dataset: { tagPos: 'tl' },
@@ -2417,8 +2557,8 @@
     const pin = el(
       'div',
       {
-        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
-        dataset: { commentId: c.id, shortId: c.short_id },
+        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${isPrivate ? ' ola-box-private' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
+        dataset: { commentId: c.id, shortId: c.short_id, visibility: c.visibility || 'public' },
         title: `[${c.short_id}] ${c.comment}`,
         style: { zIndex: String(zIndex) },
       },
@@ -2491,7 +2631,7 @@
     if (!layer) return;
     const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
 
-    const visibleComments = state.comments
+    const visibleComments = getVisibleComments()
       .filter((c) => {
         if (c.status !== 'open') return false;
         if (c.target_type !== 'pdf_region' && c.target_type !== 'pdf_text') return false;
@@ -2507,9 +2647,14 @@
         return areaB - areaA || String(a.short_id).localeCompare(String(b.short_id));
       });
 
-    const sig = visibleComments
-      .map((c) => `${c.id}:${c.short_id}:${isStalePdfComment(c) ? 1 : 0}:${state.flashingCommentId === c.id ? 1 : 0}`)
-      .join('|');
+    const sig =
+      `iso:${state.isolationMode ? 1 : 0}|` +
+      visibleComments
+        .map(
+          (c) =>
+            `${c.id}:${c.short_id}:${c.visibility || 'public'}:${isStalePdfComment(c) ? 1 : 0}:${state.flashingCommentId === c.id ? 1 : 0}`
+        )
+        .join('|');
     if (layer.dataset.renderSig === sig) {
       applySpotlightClasses();
       return;
@@ -2810,7 +2955,7 @@
 
     if (!state.activeImageEl || !state.activeImagePath) return;
 
-    const matching = state.comments
+    const matching = getVisibleComments()
       .filter(
         (c) =>
           c.status === 'open' &&
@@ -3204,11 +3349,17 @@
   // Floating Launcher Badge & Overlay Drawer (1:1 AGY Minimalist Visual)
   // ---------------------------------------------------------------------------
   const launcherCountEl = el('span', { className: 'ola-launcher-count', text: '0' });
+  const launcherIsoTagEl = el('span', {
+    className: 'ola-launcher-iso-pill',
+    dataset: { testid: 'ola-launcher-iso-tag' },
+    text: t('isolationLauncherTag'),
+    style: { display: state.isolationMode ? 'inline-flex' : 'none' },
+  });
   const launcherBtn = el(
     'button',
     {
       type: 'button',
-      className: 'ola-launcher',
+      className: `ola-launcher${state.isolationMode ? ' ola-isolated' : ''}`,
       title: t('launcherTitle'),
       dataset: { testid: 'ola-launcher' },
       onClick: () => {
@@ -3218,6 +3369,7 @@
     },
     ICONS.comment(),
     el('span', { text: 'Comments' }),
+    launcherIsoTagEl,
     launcherCountEl
   );
   rootEl.appendChild(launcherBtn);
@@ -3227,6 +3379,9 @@
     launcherCountEl.textContent = String(n);
     launcherCountEl.classList.toggle('ola-has-open', n > 0);
     drawerOpenCountEl.textContent = String(n);
+    launcherBtn.classList.toggle('ola-isolated', Boolean(state.isolationMode));
+    launcherIsoTagEl.textContent = t('isolationLauncherTag');
+    launcherIsoTagEl.style.display = state.isolationMode ? 'inline-flex' : 'none';
   }
 
   const drawerBackdrop = el('div', {
@@ -3240,9 +3395,241 @@
     text: t('readOnlyBadge'),
     style: { display: 'none' },
   });
+  const drawerIsolationBannerEl = el('div', { className: 'ola-isolation-slot' });
   const drawerFiltersEl = el('div', { className: 'ola-drawer-filters' });
   const drawerBodyEl = el('div', { className: 'ola-drawer-body' });
   const drawerFooterEl = el('div', { className: 'ola-drawer-footer' });
+
+  const isolationToggleBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: `ola-icon-btn${state.isolationMode ? ' ola-iso-active' : ''}`,
+      dataset: { testid: 'ola-isolation-toggle' },
+      'aria-pressed': String(state.isolationMode),
+      onClick: () => {
+        if (!state.currentUser || !state.currentUser.id) return;
+        if (state.isolationMode) {
+          requestExitIsolation();
+        } else {
+          setIsolationMode(true, { notify: true });
+        }
+      },
+    },
+    ICONS.shield()
+  );
+
+  function renderIsolationControls() {
+    const hasUser = Boolean(state.currentUser && state.currentUser.id);
+    isolationToggleBtn.disabled = !hasUser;
+    isolationToggleBtn.classList.toggle('ola-iso-active', Boolean(state.isolationMode));
+    isolationToggleBtn.setAttribute('aria-pressed', String(Boolean(state.isolationMode)));
+    if (!hasUser) {
+      isolationToggleBtn.title = t('isolationUnavailableTitle');
+    } else {
+      isolationToggleBtn.title = state.isolationMode
+        ? t('isolationToggleOnTitle')
+        : t('isolationToggleOffTitle');
+    }
+    updateLauncherBadge();
+  }
+
+  async function publishAllPrivateComments() {
+    const res = await apiJson(`/projects/${projectId}/comments/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all_mine: true }),
+    });
+    for (const updated of res.comments || []) {
+      upsertLocalComment(updated);
+    }
+    return res;
+  }
+
+  function setIsolationMode(enabled, options = {}) {
+    const next = Boolean(enabled);
+    if (next && (!state.currentUser || !state.currentUser.id)) {
+      showToast(t('isolationUnavailableTitle'));
+      return false;
+    }
+    state.isolationMode = next;
+    state.exitModalOpen = false;
+    savePersistedIsolationMode(projectId, next);
+    if (state.composer && typeof state.composer.syncIsolationVisibility === 'function') {
+      state.composer.syncIsolationVisibility();
+    }
+    syncLocalViews();
+    if (state.drawerOpen) {
+      renderDrawer();
+    }
+    if (options.notify) {
+      showToast(next ? t('isolationEnteredToast') : t('isolationExitedToast'));
+    }
+    if (!next) {
+      // Refresh immediately when exiting isolation to ensure latest collaborator updates are shown
+      refreshComments({ silent: true });
+    }
+    return true;
+  }
+
+  function requestExitIsolation() {
+    if (!state.isolationMode) return;
+    const privs = getMyPrivateComments();
+    if (privs.length === 0) {
+      setIsolationMode(false, { notify: true });
+      return;
+    }
+    state.exitModalOpen = true;
+    if (!state.drawerOpen) {
+      openDrawer();
+    } else {
+      renderIsolationBanner();
+    }
+  }
+
+  function renderIsolationBanner() {
+    drawerIsolationBannerEl.textContent = '';
+    if (state.tokenPanelOpen) return;
+
+    const myPrivs = getMyPrivateComments();
+
+    if (state.isolationMode) {
+      const actions = [];
+      if (myPrivs.length > 0 && state.canWrite) {
+        actions.push(
+          el('button', {
+            type: 'button',
+            className: 'ola-banner-btn ola-banner-btn-primary',
+            dataset: { testid: 'ola-banner-publish-all' },
+            text: t('isolationPublishAllBtn', { n: myPrivs.length }),
+            onClick: async () => {
+              try {
+                const res = await publishAllPrivateComments();
+                showToast(t('publishedBatchToast', { n: res.published_count }));
+              } catch (err) {
+                showToast(t('actionFailed', { msg: err.message }));
+              }
+            },
+          })
+        );
+      }
+      actions.push(
+        el('button', {
+          type: 'button',
+          className: 'ola-banner-btn',
+          dataset: { testid: 'ola-isolation-exit-btn' },
+          text: t('isolationExitBtn'),
+          onClick: () => requestExitIsolation(),
+        })
+      );
+
+      drawerIsolationBannerEl.appendChild(
+        el(
+          'div',
+          {
+            className: 'ola-isolation-banner',
+            dataset: { testid: 'ola-isolation-banner' },
+          },
+          el(
+            'div',
+            { className: 'ola-isolation-banner-text' },
+            ICONS.shield(),
+            el('span', { text: t('isolationBannerText') })
+          ),
+          el('div', { className: 'ola-isolation-banner-actions' }, ...actions)
+        )
+      );
+
+      if (state.exitModalOpen && myPrivs.length > 0) {
+        const pubExitBtn = el('button', {
+          type: 'button',
+          className: 'ola-btn ola-btn-primary',
+          dataset: { testid: 'ola-publish-and-exit-btn' },
+          text: t('isolationPublishAndExitBtn'),
+          onClick: async () => {
+            pubExitBtn.disabled = true;
+            try {
+              const res = await publishAllPrivateComments();
+              setIsolationMode(false, { notify: false });
+              showToast(t('publishedBatchToast', { n: res.published_count }));
+            } catch (err) {
+              pubExitBtn.disabled = false;
+              showToast(t('actionFailed', { msg: err.message }));
+            }
+          },
+        });
+        const keepExitBtn = el('button', {
+          type: 'button',
+          className: 'ola-btn',
+          dataset: { testid: 'ola-keep-private-exit-btn' },
+          text: t('isolationKeepPrivateExitBtn'),
+          onClick: () => setIsolationMode(false, { notify: true }),
+        });
+        const cancelBtn = el('button', {
+          type: 'button',
+          className: 'ola-btn',
+          dataset: { testid: 'ola-exit-isolation-cancel' },
+          text: t('cancel'),
+          onClick: () => {
+            state.exitModalOpen = false;
+            renderIsolationBanner();
+          },
+        });
+
+        drawerIsolationBannerEl.appendChild(
+          el(
+            'div',
+            {
+              className: 'ola-exit-modal-wrap',
+              dataset: { testid: 'ola-isolation-exit-modal' },
+            },
+            el(
+              'div',
+              { className: 'ola-exit-modal-card' },
+              el('div', {
+                className: 'ola-exit-modal-msg',
+                text: t('isolationExitPrompt', { n: myPrivs.length }),
+              }),
+              el(
+                'div',
+                { className: 'ola-exit-modal-actions' },
+                cancelBtn,
+                keepExitBtn,
+                pubExitBtn
+              )
+            )
+          )
+        );
+      }
+    } else if (myPrivs.length > 0 && state.canWrite) {
+      drawerIsolationBannerEl.appendChild(
+        el(
+          'div',
+          {
+            className: 'ola-private-bar',
+            dataset: { testid: 'ola-private-bar' },
+          },
+          el('span', { text: t('privateBarText', { n: myPrivs.length }) }),
+          el('button', {
+            type: 'button',
+            className: 'ola-banner-btn ola-banner-btn-primary',
+            dataset: { testid: 'ola-private-bar-publish-all' },
+            text: t('isolationPublishAllBtn', { n: myPrivs.length }),
+            onClick: async () => {
+              try {
+                const res = await publishAllPrivateComments();
+                showToast(t('publishedBatchToast', { n: res.published_count }));
+              } catch (err) {
+                showToast(t('actionFailed', { msg: err.message }));
+              }
+            },
+          })
+        )
+      );
+    }
+  }
+
+  renderIsolationControls();
 
   const overlayToggleBtn = el('button', {
     type: 'button',
@@ -3324,6 +3711,7 @@
     drawerRefreshBtn.title = t('refreshTitle');
     drawerCloseBtn.title = t('closeEscTitle');
     drawerReadOnlyEl.textContent = t('readOnlyBadge');
+    renderIsolationControls();
     renderOverlayToggleBtn();
     imageHintEl.textContent = t('imageDragHint');
 
@@ -3367,12 +3755,14 @@
       el(
         'div',
         { className: 'ola-btn-row', style: { gap: '4px' } },
+        isolationToggleBtn,
         overlayToggleBtn,
         langToggleBtn,
         drawerRefreshBtn,
         drawerCloseBtn
       )
     ),
+    drawerIsolationBannerEl,
     drawerFiltersEl,
     drawerBodyEl,
     drawerFooterEl
@@ -3672,6 +4062,15 @@
         })
       );
     }
+    if (c.visibility === 'private') {
+      metaChips.push(
+        el('span', {
+          className: 'ola-chip ola-chip-private',
+          dataset: { testid: 'ola-private-chip' },
+          text: t('privateBadge'),
+        })
+      );
+    }
     if (stale) {
       metaChips.push(
         el('span', {
@@ -3683,6 +4082,35 @@
     }
 
     const textNode = el('div', { className: 'ola-card-text', text: c.comment });
+
+    const publishBtn =
+      c.visibility === 'private' && isOwnComment(c)
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'ola-icon-btn ola-iso-active',
+              dataset: { testid: 'ola-card-publish' },
+              title: t('publishSingleTitle'),
+              onClick: async (e) => {
+                e.stopPropagation();
+                if (c._optimistic) return;
+                try {
+                  const res = await apiJson(`/projects/${projectId}/comments/${c.id}`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ visibility: 'public' }),
+                  });
+                  if (res && res.comment) upsertLocalComment(res.comment);
+                  showToast(t('publishedSingleToast', { id: c.short_id }));
+                } catch (err) {
+                  showToast(t('actionFailed', { msg: err.message }));
+                }
+              },
+            },
+            ICONS.globe()
+          )
+        : null;
 
     const replyBtn = el(
       'button',
@@ -3840,9 +4268,9 @@
       );
     }
 
-    // Compact collapsible replies (takes ZERO space when c.replies is empty)
+    // Compact collapsible replies (takes ZERO space when visible replies are empty)
     let repliesNode = null;
-    const replies = Array.isArray(c.replies) ? c.replies : [];
+    const replies = getVisibleReplies(c);
     if (replies.length > 0) {
       const defaultExpanded = replies.length <= 2;
       const expanded = state.replyExpandOverrides.has(c.id)
@@ -3936,7 +4364,7 @@
         : null;
 
     const actionButtons = state.canWrite
-      ? [replyBtn, editBtn, resolveBtn, deleteBtn]
+      ? [publishBtn, replyBtn, editBtn, resolveBtn, deleteBtn].filter(Boolean)
       : [];
 
     const cardEl = el(
@@ -3980,19 +4408,26 @@
       return;
     }
 
-    const filtered = state.comments.filter((c) => {
+    const filtered = getVisibleComments().filter((c) => {
       if (c.status !== state.filterStatus) return false;
       if (state.filterScope === 'current' && !matchesCurrentView(c)) return false;
       return true;
     });
 
     if (filtered.length === 0) {
+      const emptyMsg = state.isolationMode
+        ? state.filterStatus === 'open'
+          ? t('emptyOpenIsolated')
+          : t('emptyResolvedIsolated')
+        : state.filterStatus === 'open'
+          ? t('emptyOpen')
+          : t('emptyResolved');
       drawerBodyEl.appendChild(
         el(
           'div',
           { className: 'ola-empty-state' },
           el('div', {
-            text: state.filterStatus === 'open' ? t('emptyOpen') : t('emptyResolved'),
+            text: emptyMsg,
           }),
           el('div', {
             style: { marginTop: '6px' },
@@ -4214,7 +4649,7 @@
   }
 
   function buildAiPrompt() {
-    const openComments = state.comments.filter((c) => c.status === 'open');
+    const openComments = getVisibleComments().filter((c) => c.status === 'open');
     const summaryLines = openComments.slice(0, 20).map((c) => {
       const loc =
         c.target_type === 'pdf_region' || c.target_type === 'pdf_text'
@@ -4224,9 +4659,14 @@
             : `${c.file_path} L${c.start_line}-${c.end_line}`;
       return `- [${c.short_id}] (${loc}): ${c.comment.replace(/\s+/g, ' ').slice(0, 120)}`;
     });
+    const pullCmd = state.isolationMode ? 'ol-comments pull --mine' : 'ol-comments pull';
+    const resolveNote = t('aiPromptResolveNote');
+    const resolveCmd = state.isolationMode
+      ? `ol-comments resolve --all --mine --note "${resolveNote}"`
+      : `ol-comments resolve --all --note "${resolveNote}"`;
     return [
-      t('aiPromptLine1', { name: state.projectName, n: openComments.length }),
-      t('aiPromptLine2'),
+      t('aiPromptLine1', { name: state.projectName, n: openComments.length, pullCmd }),
+      t('aiPromptLine2', { resolveCmd }),
       summaryLines.length ? t('aiPromptOverview') + summaryLines.join('\n') : '',
     ].join('\n');
   }
@@ -4258,8 +4698,10 @@
         {
           type: 'button',
           className: 'ola-btn',
+          dataset: { testid: 'ola-download-zip-btn' },
           onClick: () => {
-            window.location.href = `${API_BASE}/projects/${projectId}/export.zip?status=${state.filterStatus}`;
+            const mineQs = state.isolationMode ? '&mine=1' : '';
+            window.location.href = `${API_BASE}/projects/${projectId}/export.zip?status=${state.filterStatus}${mineQs}`;
           },
         },
         ICONS.download(),
@@ -4302,7 +4744,11 @@
                 const res = await apiJson(`/projects/${projectId}/comments/resolve-batch`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ all: true, resolution_note: 'Batch resolved in web UI' }),
+                  body: JSON.stringify({
+                    all: true,
+                    mine_only: Boolean(state.isolationMode),
+                    resolution_note: 'Batch resolved in web UI',
+                  }),
                 });
                 for (const updated of res.comments || []) {
                   upsertLocalComment(updated);
@@ -4321,6 +4767,8 @@
   }
 
   function renderDrawer() {
+    renderIsolationControls();
+    renderIsolationBanner();
     renderDrawerFilters();
     renderDrawerBody();
     renderDrawerFooter();
@@ -4343,6 +4791,7 @@
   function closeDrawer() {
     state.drawerOpen = false;
     state.tokenPanelOpen = false;
+    state.exitModalOpen = false;
     state.lastCreatedToken = null;
     state.isInlineEditing = false;
     state.activeReplyCommentId = null;
@@ -4360,6 +4809,11 @@
     if (e.key === 'Escape') {
       if (lightboxEl) {
         closeLightbox();
+        return;
+      }
+      if (state.exitModalOpen) {
+        state.exitModalOpen = false;
+        renderIsolationBanner();
         return;
       }
       if (state.composer) {
@@ -4430,14 +4884,30 @@
   window.addEventListener('resize', scheduleSync, { passive: true });
   document.addEventListener('scroll', scheduleSync, { capture: true, passive: true });
 
+  async function ensureCurrentUserFallback() {
+    if (state.currentUser && state.currentUser.id) return;
+    try {
+      const data = await apiJson('/me');
+      if (data && data.user && data.user.id) {
+        state.currentUser = data.user;
+        syncLocalViews();
+      }
+    } catch (_) {
+      renderIsolationControls();
+    }
+  }
+
   // Initial Bootstrap + Multi-user Near-Real-Time Sync (5s ETag/304 while visible + focus/visibilitychange)
   scanExistingBuildFingerprint();
   ensurePdfToolbarButton();
   updateBoxBannerPosition();
   refreshEntities();
-  refreshComments();
+  refreshComments().then(() => ensureCurrentUserFallback());
   setInterval(scanExistingBuildFingerprint, 2500);
-  setInterval(() => refreshComments({ silent: true }), 5000);
+  setInterval(() => {
+    if (Date.now() - state.lastSyncOrMutationAt < 4500) return;
+    refreshComments({ silent: true });
+  }, 5000);
   window.addEventListener('focus', () => refreshComments({ silent: true }));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
@@ -4452,6 +4922,9 @@
       projectName: state.projectName,
       lang: state.lang,
       overlaysHidden: state.overlaysHidden,
+      isolationMode: state.isolationMode,
+      currentUser: state.currentUser ? { ...state.currentUser } : null,
+      myPrivateCount: getMyPrivateComments().length,
       accessLevel: state.accessLevel,
       canWrite: state.canWrite,
       boxMode: state.boxMode,
@@ -4459,7 +4932,8 @@
       currentBuildFingerprint: state.currentBuildFingerprint,
       compileMeta: { ...state.compileMeta },
       counts: { ...state.counts },
-      commentCount: state.comments.length,
+      commentCount: getVisibleComments().length,
+      totalStoredCommentCount: state.comments.length,
       activeImagePath: state.activeImagePath,
       pendingUploadCount: state.pendingUploads.size,
       composerPin: { ...state.composerPin },
@@ -4475,6 +4949,9 @@
     setBoxMode,
     setLang,
     setOverlaysHidden,
+    setIsolationMode,
+    requestExitIsolation,
+    buildAiPrompt,
     openDrawer,
     closeDrawer,
     setBuildFingerprintForTest: (fp) => updateCompileMeta({ buildId: fp }),

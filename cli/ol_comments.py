@@ -495,6 +495,8 @@ def render_local_inbox_md(payload: dict[str, Any], out_dir: Path) -> str:
             lines.append("")
 
             meta = [f"Status: `{c.get('status', 'open')}`"]
+            if c.get("visibility") == "private":
+                meta.append("Visibility: `private`")
             author = c.get("author") or {}
             if author.get("name"):
                 meta.append(f"Author: {author['name']}")
@@ -567,17 +569,22 @@ def render_local_inbox_md(payload: dict[str, Any], out_dir: Path) -> str:
     return "\n".join(lines)
 
 
-def build_agent_prompt(payload: dict[str, Any], out_dir: Path) -> str:
+def build_agent_prompt(payload: dict[str, Any], out_dir: Path, mine_only: bool = False) -> str:
     proj = payload.get("project") or {}
     pname = proj.get("name") or proj.get("id") or "Overleaf Project"
     comments = payload.get("comments") or []
     inbox_md = (out_dir.resolve() / "inbox.md").as_posix()
+    resolve_cmd = (
+        'ol-comments resolve --all --mine --note "Updated and synced"'
+        if mine_only
+        else 'ol-comments resolve --all --note "Updated and synced"'
+    )
 
     lines = [
         f'Please inspect the Overleaf review comments pulled for "{pname}" ({len(comments)} comment(s)):',
         f"1. Read `{inbox_md}` and inspect every referenced image in `crops/`, `context/`, and `refs/`.",
         "2. Update the corresponding LaTeX source files and/or figure scripts locally.",
-        '3. After verifying and syncing back to Overleaf, run `ol-comments resolve --all --note "Updated and synced"` to mark them resolved.',
+        f"3. After verifying and syncing back to Overleaf, run `{resolve_cmd}` to mark them resolved.",
     ]
     if comments:
         lines.append("")
@@ -763,7 +770,12 @@ def cmd_projects(args: argparse.Namespace) -> None:
 def cmd_list(args: argparse.Namespace) -> None:
     url, cred, _, ws_cfg = resolve_credentials(args.url, args.token, args.auth_file)
     pid, pname = resolve_project_id(url, cred, ws_cfg, args.project)
-    qs = urllib.parse.urlencode({"status": args.status})
+    query: dict[str, Any] = {"status": args.status}
+    if getattr(args, "mine", False):
+        query["mine"] = "1"
+    if getattr(args, "visibility", "all") != "all":
+        query["visibility"] = args.visibility
+    qs = urllib.parse.urlencode(query)
     data = api_request(url, cred, "GET", f"/projects/{pid}/comments?{qs}")
     comments = data.get("comments") or []
 
@@ -810,7 +822,12 @@ def cmd_pull(args: argparse.Namespace) -> None:
     else:
         out_dir = (base_for_rel / "ol-comments-inbox").resolve()
 
-    qs = urllib.parse.urlencode({"status": args.status})
+    query: dict[str, Any] = {"status": args.status}
+    if getattr(args, "mine", False):
+        query["mine"] = "1"
+    if getattr(args, "visibility", "all") != "all":
+        query["visibility"] = args.visibility
+    qs = urllib.parse.urlencode(query)
     zip_bytes = api_request(
         url, cred, "GET", f"/projects/{pid}/export.zip?{qs}", expect_bytes=True
     )
@@ -869,7 +886,9 @@ def cmd_pull(args: argparse.Namespace) -> None:
     print(f"Inbox JSON     : {(out_dir / 'inbox.json').resolve().as_posix()}")
 
     if getattr(args, "copy", False):
-        prompt_text = build_agent_prompt(payload, out_dir)
+        prompt_text = build_agent_prompt(
+            payload, out_dir, mine_only=bool(getattr(args, "mine", False))
+        )
         ok, tool_name = copy_to_clipboard(prompt_text)
         if ok:
             print(f"Copied AI prompt to clipboard via {tool_name}.")
@@ -889,6 +908,7 @@ def cmd_resolve(args: argparse.Namespace) -> None:
     body = {
         "ids": list(args.ids or []),
         "all": bool(args.all),
+        "mine_only": bool(getattr(args, "mine", False)),
         "resolution_note": args.note or "",
     }
     res = api_request(
@@ -930,6 +950,8 @@ def build_parser(default_prog: Optional[str] = None) -> argparse.ArgumentParser:
 
     p_pull = sub.add_parser("pull", help="Pull comments and high-res crops/context/refs into local inbox dir.")
     p_pull.add_argument("--status", default="open", choices=("open", "resolved", "all"), help="Filter status (default: open)")
+    p_pull.add_argument("--mine", action="store_true", help="Only pull comments authored by the authenticated user")
+    p_pull.add_argument("--visibility", default="all", choices=("all", "public", "private"), help="Filter by visibility (default: all)")
     p_pull.add_argument("--project", help="Override project ID or name")
     p_pull.add_argument("--out", help="Override output directory")
     p_pull.add_argument("--url", help="Override Overleaf base URL")
@@ -940,6 +962,8 @@ def build_parser(default_prog: Optional[str] = None) -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="List comments for the bound project.")
     p_list.add_argument("--status", default="open", choices=("open", "resolved", "all"), help="Filter status (default: open)")
+    p_list.add_argument("--mine", action="store_true", help="Only list comments authored by the authenticated user")
+    p_list.add_argument("--visibility", default="all", choices=("all", "public", "private"), help="Filter by visibility (default: all)")
     p_list.add_argument("--project", help="Override project ID or name")
     p_list.add_argument("--url", help="Override Overleaf base URL")
     p_list.add_argument("--token", help="Override CLI Token")
@@ -950,6 +974,7 @@ def build_parser(default_prog: Optional[str] = None) -> argparse.ArgumentParser:
     p_res = sub.add_parser("resolve", help="Mark comments as resolved on Overleaf.")
     p_res.add_argument("ids", nargs="*", help="Comment short IDs (e.g. c01 c02) or UUIDs")
     p_res.add_argument("--all", action="store_true", help="Resolve all open comments in the project")
+    p_res.add_argument("--mine", action="store_true", help="Only resolve comments authored by the authenticated user")
     p_res.add_argument("--note", default="", help="Optional resolution note")
     p_res.add_argument("--project", help="Override project ID or name")
     p_res.add_argument("--url", help="Override Overleaf base URL")

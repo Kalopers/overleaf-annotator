@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 
 TargetType = Literal["pdf_region", "pdf_text", "image_file", "tex_selection"]
 CommentStatus = Literal["open", "resolved"]
+CommentVisibility = Literal["public", "private"]
 
 
 class BBox(BaseModel):
@@ -52,6 +53,9 @@ class CommentCreatePayload(BaseModel):
     synctex_file: Optional[str] = Field(default=None, max_length=1000)
     synctex_line: Optional[int] = Field(default=None, ge=1)
 
+    # Visibility (Isolation / Blind Review Mode private draft)
+    visibility: CommentVisibility = "public"
+
     # Optional base64 images (for JSON submissions)
     crop_image_b64: Optional[str] = None
     context_image_b64: Optional[str] = None
@@ -70,6 +74,7 @@ class CommentUpdatePayload(BaseModel):
     comment: Optional[str] = Field(default=None, min_length=1, max_length=20000)
     status: Optional[CommentStatus] = None
     resolution_note: Optional[str] = Field(default=None, max_length=4000)
+    visibility: Optional[CommentVisibility] = None
 
     @field_validator("comment")
     @classmethod
@@ -89,7 +94,13 @@ class ResolvePayload(BaseModel):
 class BatchResolvePayload(BaseModel):
     ids: list[str] = Field(default_factory=list)
     all: bool = False
+    mine_only: bool = False
     resolution_note: str = Field(default="", max_length=4000)
+
+
+class BatchPublishPayload(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+    all_mine: bool = False
 
 
 class TokenCreatePayload(BaseModel):
