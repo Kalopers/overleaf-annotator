@@ -41,6 +41,7 @@ from .db import (
     restore_comment,
     soft_delete_comment,
     update_comment,
+    update_comment_build_fingerprint,
     upsert_project,
 )
 from .export import build_export_payload, build_export_zip_bytes
@@ -57,8 +58,10 @@ from .models import (
 from .pdf_hd import (
     await_hd_for_asset,
     await_hd_for_project,
-    fetch_or_get_cached_pdf,
+    get_cached_page_hash,
+    get_pdf_content_hashes,
     schedule_hd_crop_upgrade,
+    schedule_page_hash_backfill,
     validate_pdf_url,
 )
 from .storage import (
@@ -326,12 +329,28 @@ async def create_project_comment(
         )
         ref_images_meta.append(meta)
 
+    effective_build_fp = payload.build_fingerprint
+    need_page_hash_backfill = False
+    if (
+        payload.target_type in ("pdf_region", "pdf_text")
+        and payload.page is not None
+        and payload.pdf_url
+        and (not effective_build_fp or not effective_build_fp.startswith("ph1:"))
+    ):
+        cached_phash = get_cached_page_hash(
+            pid, payload.build_fingerprint, payload.pdf_url, payload.page
+        )
+        if cached_phash:
+            effective_build_fp = cached_phash
+        elif principal.cookie_header:
+            need_page_hash_backfill = True
+
     record = {
         "short_id": short_id,
         "project_id": pid,
         "target_type": payload.target_type,
         "page": payload.page,
-        "build_fingerprint": payload.build_fingerprint,
+        "build_fingerprint": effective_build_fp,
         "file_path": payload.file_path,
         "start_line": payload.start_line,
         "end_line": payload.end_line or payload.start_line,
@@ -357,6 +376,22 @@ async def create_project_comment(
         "visibility": payload.visibility,
     }
     created = insert_comment(record)
+
+    if (
+        need_page_hash_backfill
+        and payload.page is not None
+        and payload.pdf_url
+        and principal.cookie_header
+    ):
+        schedule_page_hash_backfill(
+            project_id=pid,
+            comment_id=created["id"],
+            page_num=payload.page,
+            build_fingerprint=payload.build_fingerprint,
+            pdf_url=payload.pdf_url,
+            cookie_header=principal.cookie_header,
+            on_resolved=update_comment_build_fingerprint,
+        )
 
     # Non-blocking pypdfium2 260 DPI HD upgrade for pdf_region crops (zero latency added to POST!)
     hd_scheduled = False
@@ -556,7 +591,7 @@ async def resolve_project_comments_batch(
     return {"resolved_count": len(resolved), "comments": resolved}
 
 
-@app.post("/api/projects/{project_id}/prefetch-pdf", status_code=202)
+@app.post("/api/projects/{project_id}/prefetch-pdf")
 async def prefetch_project_pdf(
     project_id: str,
     payload: PdfPrefetchPayload,
@@ -566,15 +601,25 @@ async def prefetch_project_pdf(
     safe_url = validate_pdf_url(pid, payload.pdf_url)
     if not safe_url:
         raise HTTPException(status_code=400, detail="Invalid pdf_url for this project")
-    asyncio.create_task(
-        fetch_or_get_cached_pdf(
-            pid,
-            payload.build_fingerprint,
-            safe_url,
-            principal.cookie_header or "",
-        )
+    info = await get_pdf_content_hashes(
+        pid,
+        payload.build_fingerprint,
+        safe_url,
+        principal.cookie_header or "",
     )
-    return {"scheduled": True}
+    if not info:
+        return {
+            "scheduled": True,
+            "cached": False,
+            "build_id": payload.build_fingerprint,
+            "page_count": 0,
+            "content_hash": None,
+            "page_hashes": {},
+        }
+    return {
+        "scheduled": True,
+        **info,
+    }
 
 
 @app.get("/api/projects/{project_id}/assets/{filename}")

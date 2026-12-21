@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import pypdfium2 as pdfium
@@ -28,6 +29,29 @@ logger = logging.getLogger("annotator.pdf_hd")
 _inflight_hd_tasks: dict[str, asyncio.Task] = {}
 # Maps cache_key -> asyncio.Lock so concurrent requests don't double-download the same PDF
 _pdf_fetch_locks: dict[str, asyncio.Lock] = {}
+# Maps cache_key -> asyncio.Lock so concurrent hash requests don't double-render the same PDF
+_pdf_hash_locks: dict[str, asyncio.Lock] = {}
+# In-memory cache of per-page deterministic PDF content hashes keyed by cached PDF filename
+_pdf_hashes_cache: dict[str, dict[str, Any]] = {}
+
+_HASH_SCHEMA_VERSION = 1
+_PDF_HASH_CACHE_MAX_MEM = 128
+_BUILD_SEG_RE = re.compile(r"/build/([^/]+)/output/[^/]+\.pdf", re.IGNORECASE)
+_UUID_PREFIX_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_build_id_from_url(pdf_url: Optional[str]) -> Optional[str]:
+    if not pdf_url:
+        return None
+    m = _BUILD_SEG_RE.search(pdf_url)
+    if not m:
+        return None
+    seg = m.group(1)
+    um = _UUID_PREFIX_RE.match(seg)
+    return um.group(1) if um else seg
 
 
 def validate_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
@@ -52,9 +76,21 @@ def validate_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
 
 def _pdf_cache_path(project_id: str, build_fingerprint: Optional[str], pdf_url: str) -> Path:
     PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    key_src = f"{project_id}:{build_fingerprint or pdf_url}"
+    # Prefer Overleaf's actual buildId from pdf_url so prefetch-pdf and HD crop
+    # always hit the same cached PDF even when build_fingerprint is a ph1:... hash.
+    url_build_id = _extract_build_id_from_url(pdf_url)
+    raw_fp = (
+        None
+        if (build_fingerprint and build_fingerprint.startswith(("ph1:", "ch1:")))
+        else build_fingerprint
+    )
+    key_src = f"{project_id}:{url_build_id or raw_fp or pdf_url}"
     digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:24]
     return PDF_CACHE_DIR / f"{project_id}_{digest}.pdf"
+
+
+def _hashes_sidecar_path(cache_path: Path) -> Path:
+    return cache_path.with_suffix(".hashes.json")
 
 
 def _prune_pdf_cache() -> None:
@@ -67,10 +103,207 @@ def _prune_pdf_cache() -> None:
         for old in files[PDF_CACHE_MAX_FILES:]:
             try:
                 old.unlink(missing_ok=True)
+                _hashes_sidecar_path(old).unlink(missing_ok=True)
+                _pdf_hashes_cache.pop(old.name, None)
             except OSError:
                 pass
     except OSError:
         pass
+
+
+def _load_cached_hashes(cache_path: Path) -> Optional[dict[str, Any]]:
+    mem = _pdf_hashes_cache.get(cache_path.name)
+    if mem is not None:
+        return mem
+    sidecar = _hashes_sidecar_path(cache_path)
+    if sidecar.is_file():
+        try:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("v") == _HASH_SCHEMA_VERSION:
+                _remember_hashes_in_mem(cache_path.name, data)
+                return data
+        except Exception:
+            pass
+    return None
+
+
+def _remember_hashes_in_mem(key: str, data: dict[str, Any]) -> None:
+    _pdf_hashes_cache[key] = data
+    while len(_pdf_hashes_cache) > _PDF_HASH_CACHE_MAX_MEM:
+        oldest_key = next(iter(_pdf_hashes_cache))
+        _pdf_hashes_cache.pop(oldest_key, None)
+
+
+def _save_cached_hashes(cache_path: Path, data: dict[str, Any]) -> None:
+    _remember_hashes_in_mem(cache_path.name, data)
+    try:
+        sidecar = _hashes_sidecar_path(cache_path)
+        tmp = sidecar.with_name(f".{sidecar.name}.tmp")
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(sidecar)
+    except OSError:
+        pass
+
+
+def _compute_pdf_hashes_sync(pdf_path: Path) -> dict[str, Any]:
+    """Compute deterministic per-page visual+text content hashes via pypdfium2.
+
+    Ignores volatile PDF metadata (/CreationDate, /ModDate, /ID, Overleaf buildId)
+    so identical recompiles always produce identical hashes, while any text, figure,
+    or layout change immediately invalidates only the affected page(s).
+    """
+    pdf = pdfium.PdfDocument(str(pdf_path))
+    try:
+        total_pages = len(pdf)
+        page_hashes: dict[str, str] = {}
+        doc_hasher = hashlib.sha256()
+        doc_hasher.update(f"v{_HASH_SCHEMA_VERSION}|pages:{total_pages}\n".encode("utf-8"))
+
+        for idx in range(total_pages):
+            page = pdf[idx]
+            try:
+                pw, ph = page.get_size()
+                text_str = ""
+                try:
+                    textpage = page.get_textpage()
+                    try:
+                        text_str = textpage.get_text_bounded() or ""
+                    finally:
+                        textpage.close()
+                except Exception:
+                    text_str = ""
+
+                # 72 DPI (1px = 1pt) grayscale bitmap: fast (~4-8ms/page) and deterministic
+                scale = 1.0
+                max_dim = max(pw, ph, 1.0)
+                if max_dim > 1200.0:
+                    scale = 1200.0 / max_dim
+
+                bitmap = page.render(
+                    scale=scale,
+                    grayscale=True,
+                    fill_color=(255, 255, 255, 255),
+                )
+                try:
+                    pil_gray = bitmap.to_pil().convert("L")
+                    bw, bh = pil_gray.size
+                    raw_bytes = pil_gray.tobytes()
+                finally:
+                    bitmap.close()
+
+                h = hashlib.sha256()
+                h.update(f"{round(pw, 1)}x{round(ph, 1)}|{bw}x{bh}\n".encode("utf-8"))
+                h.update(text_str.encode("utf-8", errors="ignore"))
+                h.update(b"\x00")
+                h.update(raw_bytes)
+                phash = f"ph1:{h.hexdigest()[:16]}"
+                page_hashes[str(idx + 1)] = phash
+                doc_hasher.update(f"{idx + 1}:{phash}\n".encode("utf-8"))
+            finally:
+                page.close()
+
+        return {
+            "v": _HASH_SCHEMA_VERSION,
+            "page_count": total_pages,
+            "content_hash": f"ch1:{doc_hasher.hexdigest()[:16]}",
+            "page_hashes": page_hashes,
+        }
+    finally:
+        pdf.close()
+
+
+def get_cached_page_hash(
+    project_id: str,
+    build_fingerprint: Optional[str],
+    pdf_url: Optional[str],
+    page_num: Optional[int],
+) -> Optional[str]:
+    """Instant non-blocking lookup of a previously computed page content hash."""
+    if not pdf_url or not page_num or page_num < 1:
+        return None
+    safe_url = validate_pdf_url(project_id, pdf_url)
+    if not safe_url:
+        return None
+    cache_path = _pdf_cache_path(project_id, build_fingerprint, safe_url)
+    cached = _load_cached_hashes(cache_path)
+    if not cached:
+        return None
+    return (cached.get("page_hashes") or {}).get(str(page_num))
+
+
+async def get_pdf_content_hashes(
+    project_id: str,
+    build_fingerprint: Optional[str],
+    pdf_url: str,
+    cookie_header: str,
+) -> Optional[dict[str, Any]]:
+    """Fetch/cache the PDF and return deterministic per-page + document content hashes."""
+    safe_url = validate_pdf_url(project_id, pdf_url)
+    if not safe_url or not cookie_header:
+        return None
+
+    pdf_path = await fetch_or_get_cached_pdf(
+        project_id, build_fingerprint, safe_url, cookie_header
+    )
+    if not pdf_path:
+        return None
+
+    cached = _load_cached_hashes(pdf_path)
+    if cached is not None:
+        return {
+            "cached": True,
+            "build_id": _extract_build_id_from_url(safe_url) or build_fingerprint,
+            "page_count": cached.get("page_count", 0),
+            "content_hash": cached.get("content_hash"),
+            "page_hashes": cached.get("page_hashes") or {},
+        }
+
+    lock = _pdf_hash_locks.setdefault(pdf_path.name, asyncio.Lock())
+    async with lock:
+        cached = _load_cached_hashes(pdf_path)
+        if cached is None:
+            try:
+                cached = await asyncio.to_thread(_compute_pdf_hashes_sync, pdf_path)
+                _save_cached_hashes(pdf_path, cached)
+            except Exception as exc:
+                logger.warning("PDF content hash computation failed for %s: %s", pdf_path.name, exc)
+                return None
+
+    return {
+        "cached": True,
+        "build_id": _extract_build_id_from_url(safe_url) or build_fingerprint,
+        "page_count": cached.get("page_count", 0),
+        "content_hash": cached.get("content_hash"),
+        "page_hashes": cached.get("page_hashes") or {},
+    }
+
+
+def schedule_page_hash_backfill(
+    project_id: str,
+    comment_id: str,
+    page_num: int,
+    build_fingerprint: Optional[str],
+    pdf_url: str,
+    cookie_header: str,
+    on_resolved: Callable[[str, str, str], Any],
+) -> None:
+    """Background backfill if a PDF comment was submitted before prefetch-pdf returned hashes."""
+    safe_url = validate_pdf_url(project_id, pdf_url)
+    if not safe_url or not cookie_header or page_num < 1:
+        return
+
+    async def _runner() -> None:
+        try:
+            info = await get_pdf_content_hashes(
+                project_id, build_fingerprint, safe_url, cookie_header
+            )
+            phash = ((info or {}).get("page_hashes") or {}).get(str(page_num))
+            if phash:
+                on_resolved(project_id, comment_id, phash)
+        except Exception as exc:
+            logger.warning("Page hash backfill failed for %s/%s: %s", project_id, comment_id, exc)
+
+    asyncio.create_task(_runner())
 
 
 async def fetch_or_get_cached_pdf(

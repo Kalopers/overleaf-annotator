@@ -461,7 +461,9 @@ with Image.open(sys.argv[1]) as im:
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('[data-testid="ola-pdf-box-btn"]', { timeout: 20000 });
     await page.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 45000 });
+    await page.waitForSelector('.pdfViewer .page[data-page-number="1"] .ola-page-layer', { timeout: 10000 });
     await page.waitForSelector('[data-testid="ola-box-banner"]', { timeout: 5000 });
+    await page.waitForTimeout(400);
     st = await page.evaluate(() => window.__overleafAnnotator.getState());
     assert.equal(st.boxMode, true, 'Forced boxMode must persist across reload via localStorage');
 
@@ -957,29 +959,121 @@ with Image.open(sys.argv[1]) as im:
     await page.waitForTimeout(300);
     assert.equal(await page.locator('.ola-card').count(), 4, 'Undo should restore deleted card');
 
-    const buildBefore = (await page.evaluate(() => window.__overleafAnnotator.getState())).currentBuildFingerprint;
+    await page.evaluate(() => window.__overleafAnnotator.waitForPdfHashes());
+    const hashStateBefore = await page.evaluate(() => window.__overleafAnnotator.getState());
+    const buildIdBefore = hashStateBefore.compileMeta.buildId;
+    const p1HashBefore = hashStateBefore.currentPageHashes?.['1'];
+    const p3HashBefore = hashStateBefore.currentPageHashes?.['3'];
+    assert(p1HashBefore && p1HashBefore.startsWith('ph1:'), `Expected ph1:... page 1 hash, got ${JSON.stringify(hashStateBefore.currentPageHashes)}`);
+    assert(p3HashBefore && p3HashBefore.startsWith('ph1:'), `Expected ph1:... page 3 hash, got ${JSON.stringify(hashStateBefore.currentPageHashes)}`);
+    log(`PDF content hashes loaded: doc=${hashStateBefore.currentContentHash}, p1=${p1HashBefore}, p3=${p3HashBefore}`);
+
+    // Helper: click Recompile and wait for BOTH new Overleaf buildId AND completed backend content hashing
+    const recompileAndWaitHashes = async (prevBuildId) => {
+      await page.locator('.toolbar-pdf-hybrid button:has-text("Recompile"), .btn-recompile').first().click();
+      await page.waitForFunction(
+        (prev) => {
+          const s = window.__overleafAnnotator?.getState();
+          return Boolean(
+            s &&
+              s.compileMeta?.buildId &&
+              s.compileMeta.buildId !== prev &&
+              s.currentPageHashesLoaded &&
+              s.currentPageHashesBuildId === s.compileMeta.buildId
+          );
+        },
+        prevBuildId,
+        { timeout: 45000 }
+      );
+      await page.waitForTimeout(400);
+      return page.evaluate(() => window.__overleafAnnotator.getState());
+    };
+
+    // 6a. Same-content recompile (% comment only): buildId MUST change, yet page hashes STAY IDENTICAL -> 0 Older build!
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
     await page.evaluate(() => {
       const view = document.querySelector('.cm-editor .cm-content')?.cmView?.view;
-      if (view) view.dispatch({ changes: { from: view.state.doc.length, insert: '\n% recompile opt check\n' } });
+      if (!view) return;
+      const doc = view.state.doc.toString();
+      const marker = `\n% identical-content recompile check ${Date.now()}\n`;
+      const idx = doc.indexOf('\n% identical-content recompile check ');
+      if (idx >= 0) {
+        view.dispatch({ changes: { from: idx, to: doc.length, insert: marker } });
+      } else {
+        view.dispatch({ changes: { from: doc.length, insert: marker } });
+      }
     });
     await page.waitForTimeout(400);
-    await page.locator('.toolbar-pdf-hybrid button:has-text("Recompile"), .btn-recompile').first().click();
-    await page.waitForFunction(
-      (prev) => {
-        const cur = window.__overleafAnnotator?.getState()?.currentBuildFingerprint;
-        return cur && cur !== prev;
-      },
-      buildBefore,
-      { timeout: 45000 }
+    const stSameRecompile = await recompileAndWaitHashes(buildIdBefore);
+    assert.notEqual(stSameRecompile.compileMeta.buildId, buildIdBefore, 'Overleaf buildId must change on recompile');
+    assert.equal(stSameRecompile.currentPageHashes?.['1'], p1HashBefore, 'Page 1 content hash MUST stay identical on same-content recompile');
+    assert.equal(stSameRecompile.currentPageHashes?.['3'], p3HashBefore, 'Page 3 content hash MUST stay identical on same-content recompile');
+    assert(
+      (await page.locator('.pdfViewer .page[data-page-number="1"] .ola-box-pin').count()) >= 2,
+      'Page 1 boxes must NOT hide after same-content recompile'
     );
-    await page.waitForTimeout(1000);
-    assert.equal(await page.locator('.pdfViewer .ola-page-layer .ola-box-pin').count(), 0, 'Stale boxes must hide after recompile');
+    await page.locator('[data-testid="ola-launcher"]').click();
+    await page.waitForTimeout(250);
+    assert.equal(await page.locator('.ola-drawer [data-testid="ola-stale-chip"]').count(), 0, 'Same-content recompile must show 0 Older build badges');
+    log('Verified: same-content recompile changes buildId but keeps page hashes identical (0 Older build)!');
+
+    // 6b. Per-page granularity: edit visible text ONLY on Page 3 -> Page 3 hash changes, Page 1 stays fresh!
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const view = document.querySelector('.cm-editor .cm-content')?.cmView?.view;
+      if (!view) return;
+      const doc = view.state.doc.toString();
+      const tag = `\\par\\noindent\\footnotesize Page-3 content hash check ${Date.now() % 100000}.`;
+      const re = /%P3HASH_START[\s\S]*?%P3HASH_END\n?/;
+      const block = `%P3HASH_START\n${tag}\n%P3HASH_END\n`;
+      if (re.test(doc)) {
+        const m = doc.match(re);
+        view.dispatch({ changes: { from: m.index, to: m.index + m[0].length, insert: block } });
+      } else {
+        const endIdx = doc.lastIndexOf('\\end{document}');
+        if (endIdx >= 0) {
+          view.dispatch({ changes: { from: endIdx, to: endIdx, insert: `\n${block}` } });
+        }
+      }
+    });
+    await page.waitForTimeout(400);
+    const stPage3Edit = await recompileAndWaitHashes(stSameRecompile.compileMeta.buildId);
+    assert.notEqual(stPage3Edit.currentPageHashes?.['3'], p3HashBefore, 'Page 3 content hash MUST change after visible edit on Page 3');
+    assert.equal(stPage3Edit.currentPageHashes?.['1'], p1HashBefore, 'Page 1 content hash MUST remain unchanged when only Page 3 is edited');
+    assert(
+      (await page.locator('.pdfViewer .page[data-page-number="1"] .ola-box-pin').count()) >= 2,
+      'Page 1 boxes must STAY visible when only Page 3 changed'
+    );
+    log(`Verified per-page granularity: p3 changed (${p3HashBefore} -> ${stPage3Edit.currentPageHashes['3']}), p1 unchanged (${p1HashBefore})!`);
+
+    // 6c. Edit visible text on Page 1 (\date{...}) -> Page 1 hash changes -> Page 1 boxes hide & Older build badge appears!
+    await page.evaluate(() => {
+      const view = document.querySelector('.cm-editor .cm-content')?.cmView?.view;
+      if (!view) return;
+      const doc = view.state.doc.toString();
+      const m = doc.match(/\\date\{[^}]*\}/);
+      if (m) {
+        view.dispatch({
+          changes: {
+            from: m.index,
+            to: m.index + m[0].length,
+            insert: `\\date{December 2026 (Rev ${Date.now() % 100000})}`,
+          },
+        });
+      }
+    });
+    await page.waitForTimeout(400);
+    const stPage1Edit = await recompileAndWaitHashes(stPage3Edit.compileMeta.buildId);
+    assert.notEqual(stPage1Edit.currentPageHashes?.['1'], p1HashBefore, 'Page 1 content hash MUST change after visible edit on Page 1');
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('.pdfViewer .ola-page-layer .ola-box-pin').count(), 0, 'Stale Page 1 boxes must hide after Page 1 visual content changed');
 
     await page.locator('[data-testid="ola-launcher"]').click();
     await page.waitForTimeout(250);
-    assert((await page.locator('.ola-drawer [data-testid="ola-stale-chip"]').count()) >= 2, 'Expected stale build badges');
+    assert((await page.locator('.ola-drawer [data-testid="ola-stale-chip"]').count()) >= 2, 'Expected stale build badges after Page 1 content changed');
+    log(`Verified true visual change detection: p1 changed (${p1HashBefore} -> ${stPage1Edit.currentPageHashes['1']}) -> stale badges shown!`);
 
     // -----------------------------------------------------------------------
     // 7. CLI Token + Security Boundaries + Read-Only Collaborator Enforcement (403 Read-only access)
@@ -1507,7 +1601,12 @@ for p in paths:
       assert(stA0.commentsEtag.includes(`-u${stA0.currentUser.id}-`), `Expected user-scoped ETag for A, got ${stA0.commentsEtag}`);
       assert(stB0.commentsEtag.includes(`-u${stB0.currentUser.id}-`), `Expected user-scoped ETag for B, got ${stB0.commentsEtag}`);
 
-      const curBuildFp = stA0.currentBuildFingerprint;
+      await page.evaluate(() => window.__overleafAnnotator.waitForPdfHashes());
+      await collabPage.evaluate(() => window.__overleafAnnotator.waitForPdfHashes());
+      const curBuildFp = await page.evaluate(() => window.__overleafAnnotator.getBuildFingerprintForPage(1));
+      const collabBuildFp = await collabPage.evaluate(() => window.__overleafAnnotator.getBuildFingerprintForPage(1));
+      assert(curBuildFp && curBuildFp.startsWith('ph1:'), `Expected ph1: page hash for User A, got ${curBuildFp}`);
+      assert.equal(collabBuildFp, curBuildFp, 'User A and User B must get identical deterministic ph1: page hash');
 
       // User B creates a public PDF region comment (cB1) on Page 1 & replies to A's existing open comment!
       const aOpenBefore = await page.evaluate(async (pid) => {
@@ -1646,8 +1745,11 @@ for p in paths:
       await collabPage.waitForSelector('[data-testid="ola-launcher"]', { state: 'visible', timeout: 25000 });
       await collabPage.waitForSelector('.pdfViewer .page[data-page-number="1"] canvas', { timeout: 45000 });
       await collabPage.waitForTimeout(800);
-      const postReloadFpA = await page.evaluate(() => window.__overleafAnnotator.getState().currentBuildFingerprint);
-      const postReloadFpB = await collabPage.evaluate(() => window.__overleafAnnotator.getState().currentBuildFingerprint);
+      await page.evaluate(() => window.__overleafAnnotator.waitForPdfHashes());
+      await collabPage.evaluate(() => window.__overleafAnnotator.waitForPdfHashes());
+      const postReloadFpA = await page.evaluate(() => window.__overleafAnnotator.getBuildFingerprintForPage(1));
+      const postReloadFpB = await collabPage.evaluate(() => window.__overleafAnnotator.getBuildFingerprintForPage(1));
+      assert.equal(postReloadFpA, postReloadFpB, 'Post-reload Page 1 content hash must match across A and B');
       const bOverlapRes = await collabPage.evaluate(
         async ({ pid, fp }) => {
           const r = await fetch(`/_annotator/api/projects/${pid}/comments`, {

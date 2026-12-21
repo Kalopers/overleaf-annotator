@@ -620,6 +620,29 @@ def update_comment(
     return serialize_comment(row, replies_map.get(existing["id"], [])) if row else None
 
 
+def update_comment_build_fingerprint(
+    project_id: str,
+    comment_id: str,
+    build_fingerprint: str,
+) -> bool:
+    """Silently backfill a deterministic ph1:... content hash onto a newly created PDF comment."""
+    if not build_fingerprint:
+        return False
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE comments
+            SET build_fingerprint = ?
+            WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+            """,
+            (build_fingerprint, project_id, comment_id),
+        )
+        changed = cur.rowcount > 0
+        if changed:
+            _bump_revision_in_conn(conn, project_id)
+    return changed
+
+
 def soft_delete_comment(
     project_id: str,
     comment_ref: str,

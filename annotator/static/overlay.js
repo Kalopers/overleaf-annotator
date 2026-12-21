@@ -456,6 +456,11 @@
     filterStatus: 'open', // 'open' | 'resolved'
     filterScope: 'all', // 'all' | 'current'
     currentBuildFingerprint: null,
+    currentContentHash: null,
+    currentPageHashes: {},
+    currentPageHashesLoaded: false,
+    currentPageHashesBuildId: null,
+    pdfPrefetchPromise: null,
     compileMeta: {
       buildId: null,
       editorId: null,
@@ -490,6 +495,14 @@
     document.documentElement.classList.add('ola-overlays-hidden');
   }
 
+  function getBuildFingerprintForPage(page) {
+    const pKey = page ? String(page) : null;
+    if (pKey && state.currentPageHashes && state.currentPageHashes[pKey]) {
+      return state.currentPageHashes[pKey];
+    }
+    return state.compileMeta.buildId || state.currentBuildFingerprint || null;
+  }
+
   function schedulePdfPrefetch() {
     const { buildId, pdfUrl } = state.compileMeta;
     if (!pdfUrl) return;
@@ -497,26 +510,61 @@
     if (state.prefetchedBuilds.has(key)) return;
     state.prefetchedBuilds.add(key);
 
-    // Fire-and-forget cache warm-up so pypdfium2 260 DPI HD crop upgrade runs in ~20ms
-    fetch(`${API_BASE}/projects/${projectId}/prefetch-pdf`, {
+    // Warm PDF cache (260 DPI HD crops) AND compute deterministic per-page content hashes
+    const reqBuildId = buildId || null;
+    const p = fetch(`${API_BASE}/projects/${projectId}/prefetch-pdf`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ pdf_url: pdfUrl, build_fingerprint: buildId || null }),
-    }).catch(() => {});
+      body: JSON.stringify({ pdf_url: pdfUrl, build_fingerprint: reqBuildId }),
+    })
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data || !data.cached || !data.page_hashes || !Object.keys(data.page_hashes).length) {
+          state.prefetchedBuilds.delete(key);
+          return null;
+        }
+        // Ignore out-of-order response if a newer compile buildId has already arrived
+        if (reqBuildId && state.compileMeta.buildId && state.compileMeta.buildId !== reqBuildId) {
+          return null;
+        }
+        const prevDocHash = state.currentContentHash;
+        const prevHashesJson = JSON.stringify(state.currentPageHashes);
+        state.currentContentHash = data.content_hash || null;
+        state.currentPageHashes = { ...data.page_hashes };
+        state.currentPageHashesLoaded = true;
+        state.currentPageHashesBuildId = data.build_id || reqBuildId;
+        if (state.currentContentHash) {
+          state.currentBuildFingerprint = state.currentContentHash;
+        }
+        const nextHashesJson = JSON.stringify(state.currentPageHashes);
+        if (prevDocHash !== state.currentContentHash || prevHashesJson !== nextHashesJson) {
+          renderAllPdfPageLayers();
+          if (state.drawerOpen && !state.tokenPanelOpen) renderDrawerBody();
+        }
+        return data;
+      })
+      .catch(() => {
+        state.prefetchedBuilds.delete(key);
+        return null;
+      });
+    state.pdfPrefetchPromise = p;
   }
 
   function updateCompileMeta(partial) {
     let buildChanged = false;
     let pdfReady = false;
+    const prevBuildId = state.compileMeta.buildId;
     for (const k of ['buildId', 'editorId', 'clsiServerId', 'pdfUrl']) {
       if (partial[k] && state.compileMeta[k] !== partial[k]) {
         state.compileMeta[k] = partial[k];
         if (k === 'pdfUrl' || k === 'buildId') pdfReady = true;
       }
     }
-    if (partial.buildId && state.currentBuildFingerprint !== partial.buildId) {
-      state.currentBuildFingerprint = partial.buildId;
+    if (partial.buildId && partial.buildId !== prevBuildId) {
+      if (!state.currentPageHashesLoaded && state.currentBuildFingerprint !== partial.buildId) {
+        state.currentBuildFingerprint = partial.buildId;
+      }
       buildChanged = true;
     }
     if (pdfReady) {
@@ -1790,7 +1838,7 @@
         page: submitSpec.page || null,
         build_fingerprint:
           submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'pdf_text'
-            ? state.currentBuildFingerprint
+            ? getBuildFingerprintForPage(submitSpec.page)
             : null,
         file_path: submitSpec.filePath || null,
         start_line: submitSpec.startLine || null,
@@ -1867,10 +1915,12 @@
             page: submitSpec.page || null,
             build_fingerprint:
               submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'pdf_text'
-                ? state.currentBuildFingerprint
+                ? getBuildFingerprintForPage(submitSpec.page)
                 : null,
             pdf_url:
-              submitSpec.targetType === 'pdf_region' ? state.compileMeta.pdfUrl : null,
+              submitSpec.targetType === 'pdf_region' || submitSpec.targetType === 'pdf_text'
+                ? state.compileMeta.pdfUrl
+                : null,
             file_path: submitSpec.filePath || null,
             start_line: submitSpec.startLine || null,
             end_line: submitSpec.endLine || null,
@@ -2257,8 +2307,20 @@
   // PDF Page Layers, Smart Non-Text Drag-to-Box, and Forced Box Mode
   // ---------------------------------------------------------------------------
   function isStalePdfComment(comment) {
-    if (!comment.build_fingerprint || !state.currentBuildFingerprint) return false;
-    return comment.build_fingerprint !== state.currentBuildFingerprint;
+    if (!comment.build_fingerprint) return false;
+    if (comment.build_fingerprint.startsWith('ph1:')) {
+      if (!state.currentPageHashesLoaded) return false;
+      const pKey = String(comment.page || 1);
+      const curHash = state.currentPageHashes[pKey];
+      return !curHash || curHash !== comment.build_fingerprint;
+    }
+    if (comment.build_fingerprint.startsWith('ch1:')) {
+      if (!state.currentContentHash) return false;
+      return comment.build_fingerprint !== state.currentContentHash;
+    }
+    const curBuildId = state.compileMeta.buildId || state.currentBuildFingerprint;
+    if (!curBuildId) return false;
+    return comment.build_fingerprint !== curBuildId;
   }
 
   function isPointOnPdfText(clientX, clientY, target, pageEl) {
@@ -4930,6 +4992,10 @@
       boxMode: state.boxMode,
       drawerOpen: state.drawerOpen,
       currentBuildFingerprint: state.currentBuildFingerprint,
+      currentContentHash: state.currentContentHash,
+      currentPageHashes: { ...state.currentPageHashes },
+      currentPageHashesLoaded: state.currentPageHashesLoaded,
+      currentPageHashesBuildId: state.currentPageHashesBuildId,
       compileMeta: { ...state.compileMeta },
       counts: { ...state.counts },
       commentCount: getVisibleComments().length,
@@ -4944,6 +5010,8 @@
       commentsRevision: state.commentsRevision,
     }),
     waitForPending: () => Promise.all(Array.from(state.pendingUploads)),
+    waitForPdfHashes: () => state.pdfPrefetchPromise || Promise.resolve(null),
+    getBuildFingerprintForPage,
     refreshComments,
     pollNow: () => refreshComments({ silent: true }),
     setBoxMode,
@@ -4954,6 +5022,19 @@
     buildAiPrompt,
     openDrawer,
     closeDrawer,
-    setBuildFingerprintForTest: (fp) => updateCompileMeta({ buildId: fp }),
+    setBuildFingerprintForTest: (fp) => {
+      if (typeof fp === 'string' && fp.startsWith('ph1:')) {
+        const next = {};
+        for (const k of Object.keys(state.currentPageHashes || { 1: '' })) {
+          next[k] = fp;
+        }
+        state.currentPageHashes = next;
+        state.currentPageHashesLoaded = true;
+        renderAllPdfPageLayers();
+        if (state.drawerOpen && !state.tokenPanelOpen) renderDrawerBody();
+        return;
+      }
+      updateCompileMeta({ buildId: fp });
+    },
   };
 })();
