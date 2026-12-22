@@ -192,8 +192,9 @@
 
 .ola-box-pin.ola-box-stale {
   border-style: dashed;
-  border-color: rgba(180, 83, 9, 0.65);
-  background: rgba(245, 158, 11, 0.05);
+  border-color: rgba(180, 83, 9, 0.52);
+  background: rgba(245, 158, 11, 0.035);
+  opacity: 0.62;
 }
 
 .ola-has-spotlight .ola-box-pin:not(.ola-spotlight) {

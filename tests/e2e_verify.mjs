@@ -1048,7 +1048,52 @@ with Image.open(sys.argv[1]) as im:
     );
     log(`Verified per-page granularity: p3 changed (${p3HashBefore} -> ${stPage3Edit.currentPageHashes['3']}), p1 unchanged (${p1HashBefore})!`);
 
-    // 6c. Edit visible text on Page 1 (\date{...}) -> Page 1 hash changes -> Page 1 boxes hide & Older build badge appears!
+    // 6c. Guard against figure PDFs polluting output.pdf hashes (frontend selector + backend validate_pdf_url)
+    const figPdfGuard = await page.evaluate(async (pid) => {
+      const api = window.__overleafAnnotator;
+      const figFirst = api.selectMainOutputPdf([
+        { path: 'figures/fig1.pdf', type: 'pdf', build: 'bad-build', url: `/project/${pid}/build/bad-build/output/figures/fig1.pdf` },
+        { path: 'output.pdf', type: 'pdf', build: 'good-build', url: `/project/${pid}/build/good-build/output/output.pdf` },
+      ]);
+      const onlyFigs = api.selectMainOutputPdf([
+        { path: 'figures/fig1.pdf', type: 'pdf', build: 'bad-build', url: `/project/${pid}/build/bad-build/output/figures/fig1.pdf` },
+        { path: 'figures/output.pdf', type: 'pdf', build: 'bad-build', url: `/project/${pid}/build/bad-build/output/figures/output.pdf` },
+      ]);
+      const urlCheckFig = api.isMainOutputPdfUrl(`/project/${pid}/build/b1/output/figures/fig1.pdf`);
+      const urlCheckSubOut = api.isMainOutputPdfUrl(`/project/${pid}/build/b1/output/figures/output.pdf`);
+      const urlCheckMain = api.isMainOutputPdfUrl(`/download/project/${pid}/build/b1/output/output.pdf?popupDownload=true`);
+      const rReject1 = await fetch(`/_annotator/api/projects/${pid}/prefetch-pdf`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pdf_url: `/project/${pid}/build/b1/output/figures/fig1.pdf`, build_fingerprint: 'b1' }),
+      });
+      const rReject2 = await fetch(`/_annotator/api/projects/${pid}/prefetch-pdf`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pdf_url: `/download/project/${pid}/build/b1/output/figures/output.pdf`, build_fingerprint: 'b1' }),
+      });
+      return {
+        figFirstPath: figFirst?.path || null,
+        figFirstBuild: figFirst?.build || null,
+        onlyFigs,
+        urlCheckFig,
+        urlCheckSubOut,
+        urlCheckMain,
+        rejectFigStatus: rReject1.status,
+        rejectSubOutStatus: rReject2.status,
+      };
+    }, projectId);
+    assert.equal(figPdfGuard.figFirstPath, 'output.pdf', `selectMainOutputPdf must skip figure PDFs: ${JSON.stringify(figPdfGuard)}`);
+    assert.equal(figPdfGuard.figFirstBuild, 'good-build');
+    assert.equal(figPdfGuard.onlyFigs, null, 'selectMainOutputPdf must ignore outputFiles containing only figure PDFs');
+    assert.equal(figPdfGuard.urlCheckFig, false);
+    assert.equal(figPdfGuard.urlCheckSubOut, false);
+    assert.equal(figPdfGuard.urlCheckMain, true);
+    assert.equal(figPdfGuard.rejectFigStatus, 400, 'Backend prefetch-pdf must reject figure PDF URLs with 400');
+    assert.equal(figPdfGuard.rejectSubOutStatus, 400, 'Backend prefetch-pdf must reject nested figures/output.pdf with 400');
+    log('Verified figure-PDF isolation guard (frontend selectMainOutputPdf + backend validate_pdf_url 400)!');
+
+    // 6d. Edit visible text on Page 1 (\date{...}) -> Page 1 hash changes -> Page 1 boxes stay visible as muted dashed .ola-box-stale + Older build badges!
     await page.evaluate(() => {
       const view = document.querySelector('.cm-editor .cm-content')?.cmView?.view;
       if (!view) return;
@@ -1068,12 +1113,46 @@ with Image.open(sys.argv[1]) as im:
     const stPage1Edit = await recompileAndWaitHashes(stPage3Edit.compileMeta.buildId);
     assert.notEqual(stPage1Edit.currentPageHashes?.['1'], p1HashBefore, 'Page 1 content hash MUST change after visible edit on Page 1');
     await page.waitForTimeout(300);
-    assert.equal(await page.locator('.pdfViewer .ola-page-layer .ola-box-pin').count(), 0, 'Stale Page 1 boxes must hide after Page 1 visual content changed');
+    const stalePinsOnP1 = await page.locator('.pdfViewer .page[data-page-number="1"] .ola-box-pin.ola-box-stale').count();
+    const freshPinsOnP1 = await page.locator('.pdfViewer .page[data-page-number="1"] .ola-box-pin:not(.ola-box-stale)').count();
+    assert(stalePinsOnP1 >= 2, `Stale Page 1 boxes must remain visible as dashed .ola-box-stale (got ${stalePinsOnP1})`);
+    assert.equal(freshPinsOnP1, 0, `Expected 0 fresh pins on modified Page 1 (got ${freshPinsOnP1})`);
+
+    // Also verify a legacy pre-ph1 raw buildId comment renders visibly as a dashed .ola-box-stale pin on Page 1
+    const legacyCommentId = await page.evaluate(async (pid) => {
+      const r = await fetch(`/_annotator/api/projects/${pid}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_type: 'pdf_region',
+          comment: 'Legacy pre-ph1 buildId comment visibility check',
+          project_name: 'Demo Paper',
+          page: 1,
+          build_fingerprint: 'legacy-build-0001',
+          bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.08 },
+        }),
+      });
+      const d = await r.json();
+      await window.__overleafAnnotator.refreshComments();
+      return d.comment?.id || null;
+    }, projectId);
+    assert(legacyCommentId, 'Failed to create legacy buildId test comment');
+    await page.waitForTimeout(200);
+    assert.equal(
+      await page.locator(`.pdfViewer .page[data-page-number="1"] .ola-box-pin.ola-box-stale[data-comment-id="${legacyCommentId}"]`).count(),
+      1,
+      'Legacy pre-ph1 comment must remain visible on canvas as a dashed .ola-box-stale pin'
+    );
+    await page.evaluate(async ({ pid, cid }) => {
+      await fetch(`/_annotator/api/projects/${pid}/comments/${cid}`, { method: 'DELETE' });
+      await window.__overleafAnnotator.refreshComments();
+    }, { pid: projectId, cid: legacyCommentId });
+    await page.waitForTimeout(150);
 
     await page.locator('[data-testid="ola-launcher"]').click();
     await page.waitForTimeout(250);
     assert((await page.locator('.ola-drawer [data-testid="ola-stale-chip"]').count()) >= 2, 'Expected stale build badges after Page 1 content changed');
-    log(`Verified true visual change detection: p1 changed (${p1HashBefore} -> ${stPage1Edit.currentPageHashes['1']}) -> stale badges shown!`);
+    log(`Verified true visual change detection & dashed stale box visibility: p1 changed (${p1HashBefore} -> ${stPage1Edit.currentPageHashes['1']}) -> ${stalePinsOnP1} dashed stale pin(s) kept visible!`);
 
     // -----------------------------------------------------------------------
     // 7. CLI Token + Security Boundaries + Read-Only Collaborator Enforcement (403 Read-only access)

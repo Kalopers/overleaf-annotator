@@ -551,19 +551,45 @@
     state.pdfPrefetchPromise = p;
   }
 
+  const MAIN_OUTPUT_PDF_PATH_RE = /^\/(?:download\/)?project\/[^/]+\/(?:build\/([^/]+)\/)?output\/output\.pdf$/i;
+
+  function isMainOutputPdfUrl(urlStr) {
+    if (!urlStr || typeof urlStr !== 'string') return false;
+    try {
+      const u = new URL(urlStr, window.location.origin);
+      return MAIN_OUTPUT_PDF_PATH_RE.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function selectMainOutputPdf(outputFiles) {
+    if (!Array.isArray(outputFiles)) return null;
+    const byPath = outputFiles.find((f) => f && f.path === 'output.pdf');
+    if (byPath) return byPath;
+    return (
+      outputFiles.find((f) => f && typeof f.url === 'string' && isMainOutputPdfUrl(f.url)) || null
+    );
+  }
+
   function updateCompileMeta(partial) {
+    if (!partial || typeof partial !== 'object') return;
     let buildChanged = false;
     let pdfReady = false;
     const prevBuildId = state.compileMeta.buildId;
+    const safePartial = { ...partial };
+    if (safePartial.pdfUrl && !isMainOutputPdfUrl(safePartial.pdfUrl)) {
+      delete safePartial.pdfUrl;
+    }
     for (const k of ['buildId', 'editorId', 'clsiServerId', 'pdfUrl']) {
-      if (partial[k] && state.compileMeta[k] !== partial[k]) {
-        state.compileMeta[k] = partial[k];
+      if (safePartial[k] && state.compileMeta[k] !== safePartial[k]) {
+        state.compileMeta[k] = safePartial[k];
         if (k === 'pdfUrl' || k === 'buildId') pdfReady = true;
       }
     }
-    if (partial.buildId && partial.buildId !== prevBuildId) {
-      if (!state.currentPageHashesLoaded && state.currentBuildFingerprint !== partial.buildId) {
-        state.currentBuildFingerprint = partial.buildId;
+    if (safePartial.buildId && safePartial.buildId !== prevBuildId) {
+      if (!state.currentPageHashesLoaded && state.currentBuildFingerprint !== safePartial.buildId) {
+        state.currentBuildFingerprint = safePartial.buildId;
       }
       buildChanged = true;
     }
@@ -576,24 +602,28 @@
     }
   }
 
-  function parseBuildFromUrl(urlStr) {
+  function parseBuildFromUrl(urlStr, fallbackBuildId) {
     if (!urlStr || typeof urlStr !== 'string') return;
     try {
       const u = new URL(urlStr, window.location.origin);
-      const m = u.pathname.match(/\/build\/([^/]+)\/output\/output\.pdf/i);
+      const m = u.pathname.match(MAIN_OUTPUT_PDF_PATH_RE);
       if (!m) return;
-      const seg = m[1];
+      const seg = m[1] || null;
       const clsi = u.searchParams.get('clsiserverid');
       const qEditorId = u.searchParams.get('editorId');
       const partial = { pdfUrl: u.pathname + u.search };
       if (clsi) partial.clsiServerId = clsi;
       if (qEditorId) partial.editorId = qEditorId;
-      const uuidMatch = seg.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(.+)$/i);
-      if (uuidMatch) {
-        partial.editorId = uuidMatch[1];
-        partial.buildId = uuidMatch[2];
-      } else {
-        partial.buildId = seg;
+      if (seg) {
+        const uuidMatch = seg.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(.+)$/i);
+        if (uuidMatch) {
+          partial.editorId = uuidMatch[1];
+          partial.buildId = uuidMatch[2];
+        } else {
+          partial.buildId = seg;
+        }
+      } else if (fallbackBuildId) {
+        partial.buildId = String(fallbackBuildId);
       }
       updateCompileMeta(partial);
     } catch (_) {
@@ -614,7 +644,7 @@
           }
         } catch (_) {}
       }
-      if (urlStr.includes('output.pdf')) {
+      if (urlStr.includes('output.pdf') && isMainOutputPdfUrl(urlStr)) {
         parseBuildFromUrl(urlStr);
       }
       const p = origFetch(input, init);
@@ -625,19 +655,17 @@
             if (!data || typeof data !== 'object') return;
             const partial = {};
             if (data.clsiServerId) partial.clsiServerId = String(data.clsiServerId);
-            if (Array.isArray(data.outputFiles)) {
-              const pdfOut = data.outputFiles.find(
-                (f) => f && (f.path === 'output.pdf' || f.type === 'pdf')
-              );
-              if (pdfOut) {
-                if (pdfOut.build) partial.buildId = String(pdfOut.build);
-                if (pdfOut.url) {
-                  partial.pdfUrl = String(pdfOut.url);
-                  parseBuildFromUrl(pdfOut.url);
-                }
+            const pdfOut = selectMainOutputPdf(data.outputFiles);
+            if (pdfOut) {
+              if (pdfOut.url && isMainOutputPdfUrl(pdfOut.url)) {
+                parseBuildFromUrl(pdfOut.url, pdfOut.build ? String(pdfOut.build) : null);
+              } else if (pdfOut.build && !pdfOut.url) {
+                partial.buildId = String(pdfOut.build);
               }
             }
-            updateCompileMeta(partial);
+            if (Object.keys(partial).length) {
+              updateCompileMeta(partial);
+            }
           }).catch(() => {});
         }).catch(() => {});
       }
@@ -646,18 +674,21 @@
   }
 
   function scanExistingBuildFingerprint() {
-    // 1) Download PDF button link (authoritative current build)
-    const dlLink = document.querySelector('a.pdf-toolbar-btn[href*="output.pdf"], a[download][href*="output.pdf"]');
-    if (dlLink && dlLink.getAttribute('href')) {
-      parseBuildFromUrl(dlLink.getAttribute('href'));
-      return;
+    // 1) Download PDF button link (authoritative current main output.pdf)
+    const dlLinks = document.querySelectorAll('a.pdf-toolbar-btn[href*="output.pdf"], a[download][href*="output.pdf"]');
+    for (const dlLink of dlLinks) {
+      const href = dlLink.getAttribute('href');
+      if (href && isMainOutputPdfUrl(href)) {
+        parseBuildFromUrl(href);
+        return;
+      }
     }
     // 2) Performance resource entries fallback (only if download link not yet mounted)
     if (!state.currentBuildFingerprint && performance && typeof performance.getEntriesByType === 'function') {
       const entries = performance.getEntriesByType('resource');
       for (let i = entries.length - 1; i >= 0; i--) {
         const name = entries[i] && entries[i].name;
-        if (name && name.includes('output.pdf')) {
+        if (name && name.includes('output.pdf') && isMainOutputPdfUrl(name)) {
           parseBuildFromUrl(name);
           break;
         }
@@ -2620,8 +2651,13 @@
       'div',
       {
         className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${isPrivate ? ' ola-box-private' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
-        dataset: { commentId: c.id, shortId: c.short_id, visibility: c.visibility || 'public' },
-        title: `[${c.short_id}] ${c.comment}`,
+        dataset: {
+          commentId: c.id,
+          shortId: c.short_id,
+          visibility: c.visibility || 'public',
+          stale: stale ? '1' : '0',
+        },
+        title: `[${c.short_id}]${stale ? ` (${t('staleBuild')})` : ''} ${c.comment}`,
         style: { zIndex: String(zIndex) },
       },
       tagEl
@@ -2699,11 +2735,16 @@
         if (c.target_type !== 'pdf_region' && c.target_type !== 'pdf_text') return false;
         if (c.page !== pageNum) return false;
         if (!c.bbox) return false;
-        if (isStalePdfComment(c) && state.flashingCommentId !== c.id) return false;
+        // Keep stale / legacy-build comments visible as muted dashed boxes (.ola-box-stale)
+        // instead of vanishing when a page changes or for pre-ph1 comments.
         return true;
       })
-      // Inverse-area ordering: largest area gets lowest z-index, smallest nested box always stays on top!
+      // Keep stale dashed pins beneath fresh pins, and within each tier sort by inverse area
+      // so smaller nested boxes always stay clickable on top!
       .sort((a, b) => {
+        const staleA = isStalePdfComment(a) ? 0 : 1;
+        const staleB = isStalePdfComment(b) ? 0 : 1;
+        if (staleA !== staleB) return staleA - staleB;
         const areaA = (a.bbox.w || 0) * (a.bbox.h || 0);
         const areaB = (b.bbox.w || 0) * (b.bbox.h || 0);
         return areaB - areaA || String(a.short_id).localeCompare(String(b.short_id));
@@ -5012,6 +5053,8 @@
     waitForPending: () => Promise.all(Array.from(state.pendingUploads)),
     waitForPdfHashes: () => state.pdfPrefetchPromise || Promise.resolve(null),
     getBuildFingerprintForPage,
+    selectMainOutputPdf,
+    isMainOutputPdfUrl,
     refreshComments,
     pollNow: () => refreshComments({ silent: true }),
     setBoxMode,

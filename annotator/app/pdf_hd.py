@@ -36,7 +36,7 @@ _pdf_hashes_cache: dict[str, dict[str, Any]] = {}
 
 _HASH_SCHEMA_VERSION = 1
 _PDF_HASH_CACHE_MAX_MEM = 128
-_BUILD_SEG_RE = re.compile(r"/build/([^/]+)/output/[^/]+\.pdf", re.IGNORECASE)
+_BUILD_SEG_RE = re.compile(r"/build/([^/]+)/output/output\.pdf$", re.IGNORECASE)
 _UUID_PREFIX_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$",
     re.IGNORECASE,
@@ -46,7 +46,8 @@ _UUID_PREFIX_RE = re.compile(
 def _extract_build_id_from_url(pdf_url: Optional[str]) -> Optional[str]:
     if not pdf_url:
         return None
-    m = _BUILD_SEG_RE.search(pdf_url)
+    path = urlparse(pdf_url.strip()).path or ""
+    m = _BUILD_SEG_RE.search(path)
     if not m:
         return None
     seg = m.group(1)
@@ -55,7 +56,7 @@ def _extract_build_id_from_url(pdf_url: Optional[str]) -> Optional[str]:
 
 
 def validate_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
-    """Strictly validate that pdf_url is a same-origin Overleaf PDF output path for project_id."""
+    """Strictly validate that pdf_url is the same-origin Overleaf main output.pdf for project_id."""
     if not pdf_url or not isinstance(pdf_url, str):
         return None
     raw = pdf_url.strip()
@@ -68,7 +69,10 @@ def validate_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
     if ".." in path.split("/"):
         return None
     pid = ensure_valid_project_id(project_id)
-    pattern = re.compile(rf"^/(?:download/)?project/{re.escape(pid)}/.+\.pdf$", re.IGNORECASE)
+    pattern = re.compile(
+        rf"^/(?:download/)?project/{re.escape(pid)}/(?:build/[^/]+/)?output/output\.pdf$",
+        re.IGNORECASE,
+    )
     if not pattern.match(path):
         return None
     return raw
@@ -77,14 +81,14 @@ def validate_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
 def _pdf_cache_path(project_id: str, build_fingerprint: Optional[str], pdf_url: str) -> Path:
     PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     # Prefer Overleaf's actual buildId from pdf_url so prefetch-pdf and HD crop
-    # always hit the same cached PDF even when build_fingerprint is a ph1:... hash.
+    # always hit the same cached main output.pdf (and bypass any older figure-PDF cache entries).
     url_build_id = _extract_build_id_from_url(pdf_url)
     raw_fp = (
         None
         if (build_fingerprint and build_fingerprint.startswith(("ph1:", "ch1:")))
         else build_fingerprint
     )
-    key_src = f"{project_id}:{url_build_id or raw_fp or pdf_url}"
+    key_src = f"{project_id}:output.pdf:{url_build_id or raw_fp or pdf_url}"
     digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:24]
     return PDF_CACHE_DIR / f"{project_id}_{digest}.pdf"
 
