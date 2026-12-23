@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app /app/app
 COPY static /app/static
 
-RUN mkdir -p /data/assets
+RUN mkdir -p /data/assets /data/snapshots /data/diff_cache /data/page_renders
 
 EXPOSE 8787
 

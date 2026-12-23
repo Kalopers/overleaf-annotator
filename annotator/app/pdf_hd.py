@@ -216,6 +216,19 @@ def _compute_pdf_hashes_sync(pdf_path: Path) -> dict[str, Any]:
         pdf.close()
 
 
+def get_cached_pdf_path(
+    project_id: str,
+    build_fingerprint: Optional[str],
+    pdf_url: Optional[str],
+) -> Optional[Path]:
+    """Return existing cached PDF path on disk if present."""
+    safe_url = validate_pdf_url(project_id, pdf_url)
+    if not safe_url:
+        return None
+    p = _pdf_cache_path(project_id, build_fingerprint, safe_url)
+    return p if (p.is_file() and p.stat().st_size > 100) else None
+
+
 def get_cached_page_hash(
     project_id: str,
     build_fingerprint: Optional[str],

@@ -2070,6 +2070,105 @@ for p in paths:
       await collabCtx.close();
     }
 
+    // -----------------------------------------------------------------------
+    // 10. Side-by-Side PDF Version Diff + Comment History + Overleaf History Bridge
+    // -----------------------------------------------------------------------
+    log('Testing Side-by-Side PDF Version Diff, Comment History, Labeling & Overleaf History Bridge...');
+    await page.evaluate(() => window.__overleafAnnotator.openDrawer());
+    await page.waitForSelector('[data-testid="ola-diff-open-btn"]', { state: 'visible', timeout: 5000 });
+
+    const [diffPage] = await Promise.all([
+      reviewerCtx.waitForEvent('page'),
+      page.locator('[data-testid="ola-diff-open-btn"]').click(),
+    ]);
+    const diffPageErrors = [];
+    diffPage.on('pageerror', (err) => diffPageErrors.push(err.message));
+
+    await diffPage.waitForURL(new RegExp(`/_annotator/static/diff\\.html\\?project=${projectId}`), { timeout: 15000 });
+    await diffPage.waitForFunction(
+      () => {
+        const s = window.__overleafDiff?.getState?.();
+        return Boolean(s && s.snapshotCount >= 2 && s.summary !== null);
+      },
+      null,
+      { timeout: 25000 }
+    );
+
+    let diffState = await diffPage.evaluate(() => window.__overleafDiff.getState());
+    log(`Diff page loaded: ${diffState.snapshotCount} snapshots, historyAvailable=${diffState.historyAvailable}, summary=${JSON.stringify(diffState.summary)}`);
+    assert(diffState.snapshotCount >= 2, `Expected >= 2 auto-saved PDF snapshots, got ${diffState.snapshotCount}`);
+
+    // Default selection compares snapshots[1] (Page 3 edit) vs snapshots[0] (Page 1 \date Rev edit) -> both del & ins on Page 1!
+    const prevSnap = diffState.snapshots[1];
+    const newestSnap = diffState.snapshots[0];
+    assert.equal(diffState.baseId, prevSnap.id, 'Default Base should be snapshots[1]');
+    assert.equal(diffState.headId, newestSnap.id, 'Default Head should be snapshots[0]');
+
+    assert(diffState.summary && !diffState.summary.identical, `Expected non-identical diff between prev & newest snapshots: ${JSON.stringify(diffState.summary)}`);
+    assert(diffState.summary.changed_pages.includes(1), `Expected Page 1 in changed_pages: ${JSON.stringify(diffState.summary)}`);
+    assert(diffState.summary.deleted_words > 0 && diffState.summary.inserted_words > 0, `Expected word diffs: ${JSON.stringify(diffState.summary)}`);
+
+    // Verify red deletion highlights in Base pane and green insertion highlights in Head pane
+    assert((await diffPage.locator('[data-testid="old-pane-base"] [data-testid="old-diff-del"]').count()) > 0, 'Expected red deletion bars on Base pane');
+    assert((await diffPage.locator('[data-testid="old-pane-head"] [data-testid="old-diff-ins"]').count()) > 0, 'Expected green insertion bars on Head pane');
+
+    // Verify lazy-loaded 180 DPI page PNG rendered crisply
+    await diffPage.waitForFunction(() => {
+      const img = document.querySelector('[data-testid="old-pane-head"] .old-page-img[data-page="1"]');
+      return Boolean(img && img.complete && img.naturalWidth >= 900);
+    }, null, { timeout: 15000 });
+
+    // Verify historical comments (including resolved) appear in Base/Head & test snapshot labeling
+    assert(diffState.baseCommentCount >= 1 || diffState.headCommentCount >= 1, `Expected comments attached to diff snapshots: ${JSON.stringify(diffState)}`);
+
+    await diffPage.locator('[data-testid="old-label-btn"]').click();
+    await diffPage.waitForSelector('[data-testid="old-label-modal"]:not(.old-hidden)', { timeout: 5000 });
+    await diffPage.locator('[data-testid="old-label-input"]').fill('E2E Verified Revision');
+    await diffPage.locator('[data-testid="old-label-save"]').click();
+    await diffPage.waitForSelector('[data-testid="old-label-modal"]', { state: 'hidden', timeout: 8000 });
+    await diffPage.waitForTimeout(400);
+    const labeledOptionText = await diffPage.locator('[data-testid="old-head-select"]').evaluate((sel) => sel.options[sel.selectedIndex]?.textContent || '');
+    assert(labeledOptionText.includes('E2E Verified Revision'), `Expected saved label in dropdown, got "${labeledOptionText}"`);
+
+    // Verify Overleaf History TeX Diff tab & graceful token fallback
+    await diffPage.locator('[data-testid="old-tab-tex"]').click();
+    await diffPage.waitForTimeout(800);
+    const texPanelText = await diffPage.locator('[data-testid="old-tex-diff-body"]').innerText();
+    log(`TeX History Diff tab loaded (len=${texPanelText.length}, historyAvailable=${diffState.historyAvailable})`);
+
+    // Token auth (cookie-less) to /history/tex-diff must degrade gracefully (HTTP 200, available: false, no 500)
+    const tokenHistoryCheck = await page.evaluate(
+      async ({ pid, tok }) => {
+        const r = await fetch(`/_annotator/api/projects/${pid}/history/tex-diff?from_v=0&to_v=5`, {
+          credentials: 'omit',
+          headers: { Authorization: `Bearer ${tok}` },
+        });
+        return { status: r.status, body: await r.json() };
+      },
+      { pid: projectId, tok: rawToken }
+    );
+    assert.equal(tokenHistoryCheck.status, 200, 'Token history/tex-diff must return 200 graceful fallback');
+    assert.equal(tokenHistoryCheck.body.available, false, 'Token history/tex-diff must report available:false');
+
+    // Unauthenticated /snapshots & /diff must return 401
+    const unauthDiffStatus = await page.evaluate(
+      async ({ pid, b, h }) => {
+        const r1 = await fetch(`/_annotator/api/projects/${pid}/snapshots`, { credentials: 'omit' });
+        const r2 = await fetch(`/_annotator/api/projects/${pid}/diff?base=${b}&head=${h}`, { credentials: 'omit' });
+        return { snaps: r1.status, diff: r2.status };
+      },
+      { pid: projectId, b: prevSnap.id, h: newestSnap.id }
+    );
+    assert.equal(unauthDiffStatus.snaps, 401);
+    assert.equal(unauthDiffStatus.diff, 401);
+
+    await diffPage.locator('[data-testid="old-tab-comments"]').click();
+    await diffPage.waitForTimeout(250);
+    await diffPage.screenshot({ path: path.join(TESTS_DIR, 'screenshot_diff_page.png') });
+    assert.equal(diffPageErrors.length, 0, `Diff page JS errors: ${JSON.stringify(diffPageErrors)}`);
+    await diffPage.close();
+    log('Side-by-Side PDF Diff UI, Labeling, Overleaf History Bridge & Auth boundaries verified!');
+
     // Final CSP & console error check before closing reviewer context
     const finalCsp = await page.evaluate(() => window.__cspViolations || []);
     assert.equal(finalCsp.length, 0, `CSP violations: ${JSON.stringify(finalCsp)}`);

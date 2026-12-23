@@ -115,6 +115,17 @@ class PdfPrefetchPayload(BaseModel):
     build_fingerprint: Optional[str] = Field(default=None, max_length=200)
 
 
+class SnapshotLabelPayload(BaseModel):
+    snapshot_id: Optional[str] = Field(default=None, max_length=120)
+    label: str = Field(default="", max_length=200)
+    sync_overleaf_label: bool = False
+
+    @field_validator("label")
+    @classmethod
+    def clean_label(cls, value: str) -> str:
+        return value.strip()
+
+
 class ReplyCreatePayload(BaseModel):
     body: str = Field(..., min_length=1, max_length=10000)
 

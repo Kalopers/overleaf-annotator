@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Overleaf Annotator · PDF Version Diff</title>
+  <link rel="stylesheet" href="diff.css" />
+  <script src="diff.js" defer></script>
+</head>
+<body>
+  <div id="app" class="old-app">
+    <header class="old-topbar" data-testid="old-topbar">
+      <div class="old-topbar-row old-topbar-primary">
+        <div class="old-brand">
+          <a id="backToProjectLink" class="old-back-link" href="#" data-testid="old-back-link">← Overleaf</a>
+          <span class="old-brand-sep">/</span>
+          <h1 id="projectTitle" class="old-project-title" data-testid="old-project-title">PDF Diff</h1>
+        </div>
+
+        <div class="old-version-pickers">
+          <div class="old-picker-group old-picker-base">
+            <span class="old-side-pill old-pill-base" id="baseLabelTag">BASE</span>
+            <select id="baseSelect" class="old-select" data-testid="old-base-select"></select>
+          </div>
+          <button type="button" id="swapBtn" class="old-icon-btn" data-testid="old-swap-btn" title="Swap versions">⇄</button>
+          <div class="old-picker-group old-picker-head">
+            <span class="old-side-pill old-pill-head" id="headLabelTag">HEAD</span>
+            <select id="headSelect" class="old-select" data-testid="old-head-select"></select>
+          </div>
+          <button type="button" id="labelBtn" class="old-btn" data-testid="old-label-btn">Label</button>
+        </div>
+
+        <div class="old-right-actions">
+          <select id="zoomSelect" class="old-select old-select-compact" data-testid="old-zoom-select" title="Zoom">
+            <option value="0.75">75%</option>
+            <option value="1" selected>100%</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+          </select>
+          <button type="button" id="langBtn" class="old-btn old-btn-compact" data-testid="old-lang-btn">中文</button>
+          <button type="button" id="drawerToggleBtn" class="old-btn old-btn-compact old-btn-active" data-testid="old-drawer-toggle">Panel</button>
+        </div>
+      </div>
+
+      <div class="old-topbar-row old-topbar-secondary">
+        <div class="old-summary-group">
+          <span id="summaryPill" class="old-summary-pill" data-testid="old-summary-pill">Loading…</span>
+          <div class="old-nav-group">
+            <button type="button" id="prevChangeBtn" class="old-btn old-btn-compact" data-testid="old-prev-change">↑ Prev</button>
+            <button type="button" id="nextChangeBtn" class="old-btn old-btn-compact" data-testid="old-next-change">↓ Next</button>
+          </div>
+          <div id="pageDotsBar" class="old-dots-bar" data-testid="old-page-dots"></div>
+        </div>
+
+        <div class="old-toggles-group">
+          <label class="old-toggle" data-testid="old-toggle-sync">
+            <input type="checkbox" id="syncScrollChk" checked />
+            <span id="syncScrollLbl">Sync scroll</span>
+          </label>
+          <label class="old-toggle" data-testid="old-toggle-diff">
+            <input type="checkbox" id="showDiffChk" checked />
+            <span id="showDiffLbl">Diff highlights</span>
+          </label>
+          <label class="old-toggle" data-testid="old-toggle-comments">
+            <input type="checkbox" id="showCommentsChk" checked />
+            <span id="showCommentsLbl">Comments</span>
+          </label>
+          <label class="old-toggle" data-testid="old-toggle-visual">
+            <input type="checkbox" id="showVisualChk" />
+            <span id="showVisualLbl">Visual hints</span>
+          </label>
+          <label class="old-toggle" data-testid="old-toggle-mine">
+            <input type="checkbox" id="mineOnlyChk" />
+            <span id="mineOnlyLbl">Only mine</span>
+          </label>
+          <button type="button" id="texDiffBtn" class="old-btn old-btn-compact" data-testid="old-tex-diff-btn">TeX Diff</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="old-workspace">
+      <section class="old-panes-wrap" id="panesWrap">
+        <div class="old-pane old-pane-base" data-testid="old-pane-base">
+          <div class="old-pane-header old-pane-header-base">
+            <span class="old-pane-badge old-pill-base" id="basePaneBadge">BASE</span>
+            <span class="old-pane-meta" id="basePaneMeta" data-testid="old-base-meta">—</span>
+            <a id="baseDownloadLink" class="old-pane-link" target="_blank" rel="noopener">PDF</a>
+          </div>
+          <div class="old-pane-scroll" id="baseScroll" data-testid="old-base-scroll">
+            <div class="old-pages-list" id="basePages"></div>
+          </div>
+        </div>
+
+        <div class="old-pane old-pane-head" data-testid="old-pane-head">
+          <div class="old-pane-header old-pane-header-head">
+            <span class="old-pane-badge old-pill-head" id="headPaneBadge">HEAD</span>
+            <span class="old-pane-meta" id="headPaneMeta" data-testid="old-head-meta">—</span>
+            <a id="headDownloadLink" class="old-pane-link" target="_blank" rel="noopener">PDF</a>
+          </div>
+          <div class="old-pane-scroll" id="headScroll" data-testid="old-head-scroll">
+            <div class="old-pages-list" id="headPages"></div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="old-drawer" id="rightDrawer" data-testid="old-drawer">
+        <div class="old-drawer-tabs">
+          <button type="button" class="old-tab-btn old-tab-active" id="tabCommentsBtn" data-testid="old-tab-comments">Comments</button>
+          <button type="button" class="old-tab-btn" id="tabTexBtn" data-testid="old-tab-tex">TeX History Diff</button>
+        </div>
+
+        <div class="old-drawer-panel" id="panelComments" data-testid="old-panel-comments">
+          <div class="old-filter-bar" id="commentFilterBar">
+            <button type="button" class="old-filter-chip old-filter-active" data-filter="all" data-testid="old-filter-all">All</button>
+            <button type="button" class="old-filter-chip" data-filter="open" data-testid="old-filter-open">Open</button>
+            <button type="button" class="old-filter-chip" data-filter="resolved_between" data-testid="old-filter-resolved">Resolved</button>
+          </div>
+          <div class="old-drawer-body" id="commentsList" data-testid="old-comments-list"></div>
+        </div>
+
+        <div class="old-drawer-panel old-hidden" id="panelTex" data-testid="old-panel-tex">
+          <div class="old-drawer-body" id="texDiffBody" data-testid="old-tex-diff-body"></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Label Modal -->
+    <div id="labelModalBackdrop" class="old-modal-backdrop old-hidden" data-testid="old-label-modal">
+      <div class="old-modal">
+        <div class="old-modal-header">
+          <h3 id="labelModalTitle">Label PDF Snapshot</h3>
+          <button type="button" id="labelModalClose" class="old-icon-btn">×</button>
+        </div>
+        <div class="old-modal-body">
+          <label class="old-field">
+            <span id="labelTargetLbl">Snapshot</span>
+            <select id="labelTargetSelect" class="old-select" style="width:100%"></select>
+          </label>
+          <label class="old-field">
+            <span id="labelInputLbl">Label Name</span>
+            <input type="text" id="labelInput" class="old-input" data-testid="old-label-input" maxlength="160" placeholder="e.g. ACL Submission v1" />
+          </label>
+          <label class="old-toggle" style="margin-top:4px">
+            <input type="checkbox" id="syncOverleafLabelChk" checked />
+            <span id="syncOverleafLabelLbl">Also create Overleaf History Label</span>
+          </label>
+        </div>
+        <div class="old-modal-footer">
+          <button type="button" id="labelCancelBtn" class="old-btn">Cancel</button>
+          <button type="button" id="labelSaveBtn" class="old-btn old-btn-primary" data-testid="old-label-save">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Image Lightbox -->
+    <div id="lightboxBackdrop" class="old-modal-backdrop old-hidden" data-testid="old-lightbox">
+      <div class="old-lightbox-card">
+        <div class="old-modal-header">
+          <h3 id="lightboxTitle">Image Preview</h3>
+          <button type="button" id="lightboxClose" class="old-icon-btn">×</button>
+        </div>
+        <div class="old-lightbox-body" id="lightboxBody"></div>
+      </div>
+    </div>
+
+    <div id="toastWrap" class="old-toast-wrap"></div>
+  </div>
+</body>
+</html>

@@ -164,6 +164,7 @@
       privateBarText: 'You have {n} private comment(s) visible only to you',
       emptyOpenIsolated: 'No open comments from you in isolation mode yet.',
       emptyResolvedIsolated: 'No resolved comments from you in isolation mode yet.',
+      diffBtnTitle: 'Side-by-side PDF version diff & comment history (opens new tab)',
     },
     zh: {
       justNow: '刚刚',
@@ -310,6 +311,7 @@
       privateBarText: '你有 {n} 条仅自己可见的私密批注',
       emptyOpenIsolated: '隔离模式中，你还没有待处理批注。',
       emptyResolvedIsolated: '隔离模式中，你还没有已解决批注。',
+      diffBtnTitle: '打开 PDF 双栏版本对比与历史批注（新标签页）',
     },
   };
 
@@ -765,6 +767,7 @@
     reply: () => svgIcon(['M9 17l-5-5 5-5', 'M20 18v-2a4 4 0 0 0-4-4H4']),
     shield: () => svgIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z']),
     globe: () => svgIcon(['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'M2 12h20', 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z']),
+    diff: () => svgIcon(['M3 4h7v16H3z', 'M14 4h7v16h-7z', 'M5.5 9h2', 'M16.5 9h2', 'M17.5 8v2', 'M5.5 14h2', 'M16.5 14h2']),
   };
 
   function clamp(v, min, max) {
@@ -3503,6 +3506,21 @@
   const drawerBodyEl = el('div', { className: 'ola-drawer-body' });
   const drawerFooterEl = el('div', { className: 'ola-drawer-footer' });
 
+  const diffOpenBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'ola-icon-btn',
+      dataset: { testid: 'ola-diff-open-btn' },
+      title: t('diffBtnTitle'),
+      onClick: () => {
+        const diffUrl = `/_annotator/static/diff.html?project=${encodeURIComponent(projectId)}`;
+        window.open(diffUrl, '_blank', 'noopener');
+      },
+    },
+    ICONS.diff()
+  );
+
   const isolationToggleBtn = el(
     'button',
     {
@@ -3813,6 +3831,7 @@
     langToggleBtn.title = t('langSwitchTitle');
     drawerRefreshBtn.title = t('refreshTitle');
     drawerCloseBtn.title = t('closeEscTitle');
+    diffOpenBtn.title = t('diffBtnTitle');
     drawerReadOnlyEl.textContent = t('readOnlyBadge');
     renderIsolationControls();
     renderOverlayToggleBtn();
@@ -3858,6 +3877,7 @@
       el(
         'div',
         { className: 'ola-btn-row', style: { gap: '4px' } },
+        diffOpenBtn,
         isolationToggleBtn,
         overlayToggleBtn,
         langToggleBtn,

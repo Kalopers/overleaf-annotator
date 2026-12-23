@@ -29,22 +29,36 @@ from .db import (
     batch_resolve_comments,
     delete_reply,
     find_comment,
+    get_latest_pdf_snapshot,
+    get_pdf_snapshot,
     get_project_comment_counts,
     get_project_names,
     get_project_revision,
+    get_snapshot_comment_counts,
     init_db,
     insert_comment,
     insert_reply,
     is_asset_visible_to_user,
     list_comments,
+    list_pdf_snapshots,
+    partition_comments_for_diff,
     publish_private_comments,
     restore_comment,
     soft_delete_comment,
     update_comment,
     update_comment_build_fingerprint,
+    update_pdf_snapshot_history_version,
+    update_pdf_snapshot_label,
     upsert_project,
 )
 from .export import build_export_payload, build_export_zip_bytes
+from .history_bridge import (
+    create_overleaf_history_label,
+    enrich_snapshots_with_history,
+    fetch_latest_history_version,
+    fetch_overleaf_history_meta,
+    fetch_overleaf_tex_diff,
+)
 from .models import (
     BatchPublishPayload,
     BatchResolvePayload,
@@ -53,12 +67,22 @@ from .models import (
     PdfPrefetchPayload,
     ReplyCreatePayload,
     ResolvePayload,
+    SnapshotLabelPayload,
     TokenCreatePayload,
+)
+from .pdf_diff import (
+    backfill_snapshots_from_pdf_cache_sync,
+    ensure_project_backfilled,
+    get_or_compute_pdf_diff,
+    render_snapshot_page_png,
+    save_snapshot_from_pdf_sync,
+    snapshot_pdf_path,
 )
 from .pdf_hd import (
     await_hd_for_asset,
     await_hd_for_project,
     get_cached_page_hash,
+    get_cached_pdf_path,
     get_pdf_content_hashes,
     schedule_hd_crop_upgrade,
     schedule_page_hash_backfill,
@@ -76,8 +100,12 @@ from .storage import (
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
-    await close_http_client()
+    # Rescue any legacy cached multi-page paper PDFs into persistent snapshots in the background
+    asyncio.create_task(asyncio.to_thread(backfill_snapshots_from_pdf_cache_sync))
+    try:
+        yield
+    finally:
+        await close_http_client()
 
 
 app = FastAPI(
@@ -616,10 +644,250 @@ async def prefetch_project_pdf(
             "content_hash": None,
             "page_hashes": {},
         }
+
+    # Automatically persist deduplicated PDF snapshot & asynchronously attach Overleaf History toV
+    snapshot_id: Optional[str] = None
+    cached_pdf = get_cached_pdf_path(pid, payload.build_fingerprint, safe_url)
+    if cached_pdf is not None and info.get("content_hash"):
+        try:
+            saved = await asyncio.to_thread(
+                save_snapshot_from_pdf_sync,
+                project_id=pid,
+                pdf_path=cached_pdf,
+                hash_info=info,
+                source="auto",
+                created_by_id=principal.user_id,
+                created_by_name=principal.user_name,
+            )
+            if saved:
+                snap, _created_new = saved
+                snapshot_id = snap["id"]
+                if snap.get("history_version") is None and principal.cookie_header:
+                    cookie_hdr = principal.cookie_header
+
+                    async def _attach_history_v(target_pid: str, target_snap_id: str, ck: str) -> None:
+                        ver = await fetch_latest_history_version(target_pid, ck, timeout=2.0)
+                        if ver is not None:
+                            await asyncio.to_thread(
+                                update_pdf_snapshot_history_version,
+                                target_pid,
+                                target_snap_id,
+                                ver,
+                            )
+
+                    asyncio.create_task(_attach_history_v(pid, snapshot_id, cookie_hdr))
+        except Exception:
+            pass
+
     return {
         "scheduled": True,
+        "snapshot_id": snapshot_id,
         **info,
     }
+
+
+# ---------------------------------------------------------------------------
+# PDF Snapshots, Side-by-Side Diff & Overleaf History Integration
+# ---------------------------------------------------------------------------
+@app.get("/api/projects/{project_id}/snapshots")
+async def get_project_snapshots(
+    project_id: str,
+    mine: bool = Query(default=False),
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid, access_level = await get_project_access_level(principal, project_id)
+    can_write = can_write_access_level(access_level)
+
+    await ensure_project_backfilled(pid)
+    snapshots = list_pdf_snapshots(pid)
+    counts_map = get_snapshot_comment_counts(
+        pid,
+        snapshots,
+        viewer_user_id=principal.user_id,
+        mine_only=mine,
+    )
+    history_meta = await fetch_overleaf_history_meta(pid, principal.cookie_header)
+    enriched = enrich_snapshots_with_history(snapshots, history_meta)
+    for item in enriched:
+        item["comment_counts"] = counts_map.get(
+            item["id"], {"total": 0, "open": 0, "resolved": 0}
+        )
+
+    project_name = get_project_names([pid]).get(pid) or pid
+    if project_name == pid and principal.cookie_header:
+        try:
+            projs = await fetch_overleaf_user_projects(principal.cookie_header)
+            for p in projs:
+                if p.get("id") == pid and p.get("name"):
+                    project_name = p["name"]
+                    upsert_project(pid, project_name)
+                    break
+        except Exception:
+            pass
+
+    return {
+        "project_id": pid,
+        "project_name": project_name,
+        "access_level": access_level,
+        "can_write": can_write,
+        "current_user": {
+            "id": principal.user_id,
+            "name": principal.user_name,
+            "email": principal.user_email,
+        },
+        "snapshots": enriched,
+        "history": history_meta,
+    }
+
+
+@app.post("/api/projects/{project_id}/snapshots")
+async def label_project_snapshot(
+    project_id: str,
+    payload: SnapshotLabelPayload,
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id, require_write=True)
+    await ensure_project_backfilled(pid)
+
+    target = (
+        get_pdf_snapshot(pid, payload.snapshot_id)
+        if payload.snapshot_id
+        else get_latest_pdf_snapshot(pid)
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+
+    updated = update_pdf_snapshot_label(pid, target["id"], payload.label)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+
+    overleaf_sync: dict[str, Any] = {"synced_to_overleaf": False}
+    if payload.sync_overleaf_label and payload.label:
+        ver = updated.get("history_version")
+        if ver is None and principal.cookie_header:
+            ver = await fetch_latest_history_version(pid, principal.cookie_header, timeout=2.5)
+            if ver is not None:
+                update_pdf_snapshot_history_version(pid, updated["id"], ver)
+                updated["history_version"] = ver
+        overleaf_sync = await create_overleaf_history_label(
+            pid,
+            ver,
+            payload.label,
+            principal.cookie_header,
+        )
+
+    return {
+        "snapshot": updated,
+        "synced_to_overleaf": bool(overleaf_sync.get("synced_to_overleaf")),
+        "overleaf_sync": overleaf_sync,
+    }
+
+
+@app.get("/api/projects/{project_id}/snapshots/{snapshot_id}/pdf")
+async def get_project_snapshot_pdf(
+    project_id: str,
+    snapshot_id: str,
+    principal: AuthPrincipal = Depends(authenticate_request),
+):
+    pid = await require_project_access(principal, project_id)
+    snap = get_pdf_snapshot(pid, snapshot_id)
+    if not snap:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+    try:
+        pdf_path = snapshot_pdf_path(pid, snap["filename"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="Snapshot PDF file not found")
+    return FileResponse(
+        path=str(pdf_path),
+        media_type="application/pdf",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@app.get("/api/projects/{project_id}/snapshots/{snapshot_id}/pages/{page_num}.png")
+async def get_project_snapshot_page_png(
+    project_id: str,
+    snapshot_id: str,
+    page_num: int,
+    dpi: int = Query(default=180, ge=72, le=240),
+    principal: AuthPrincipal = Depends(authenticate_request),
+):
+    pid = await require_project_access(principal, project_id)
+    snap = get_pdf_snapshot(pid, snapshot_id)
+    if not snap:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+    if page_num < 1 or page_num > int(snap.get("page_count") or 0):
+        raise HTTPException(status_code=404, detail="Page out of bounds")
+    try:
+        png_path = await render_snapshot_page_png(pid, snap, page_num, dpi=dpi)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return FileResponse(
+        path=str(png_path),
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@app.get("/api/projects/{project_id}/diff")
+async def get_project_pdf_diff(
+    project_id: str,
+    base: str = Query(..., min_length=1),
+    head: str = Query(..., min_length=1),
+    mine: bool = Query(default=False),
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    await ensure_project_backfilled(pid)
+
+    base_snap = get_pdf_snapshot(pid, base)
+    head_snap = get_pdf_snapshot(pid, head)
+    if not base_snap or not head_snap:
+        raise HTTPException(status_code=404, detail="Base or head snapshot not found")
+
+    try:
+        diff_data = await get_or_compute_pdf_diff(pid, base_snap, head_snap)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    partitioned = partition_comments_for_diff(
+        pid,
+        base_snap,
+        head_snap,
+        viewer_user_id=principal.user_id,
+        mine_only=mine,
+    )
+    return {
+        "project_id": pid,
+        "base_snapshot": base_snap,
+        "head_snapshot": head_snap,
+        **diff_data,
+        **partitioned,
+    }
+
+
+@app.get("/api/projects/{project_id}/history/tex-diff")
+async def get_project_history_tex_diff(
+    project_id: str,
+    from_v: int = Query(..., ge=0),
+    to_v: int = Query(..., ge=0),
+    pathname: Optional[str] = Query(default=None),
+    principal: AuthPrincipal = Depends(authenticate_request),
+) -> dict[str, Any]:
+    pid = await require_project_access(principal, project_id)
+    return await fetch_overleaf_tex_diff(
+        pid,
+        from_v,
+        to_v,
+        principal.cookie_header,
+        pathname=pathname,
+    )
 
 
 @app.get("/api/projects/{project_id}/assets/{filename}")
