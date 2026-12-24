@@ -1437,20 +1437,57 @@
 
   function getValidTextHighlightRects(c) {
     if (!c || c.target_type !== 'pdf_text' || !Array.isArray(c.highlight_rects)) return [];
-    return c.highlight_rects.filter(
-      (hr) =>
-        hr &&
-        typeof hr.x === 'number' &&
-        Number.isFinite(hr.x) &&
-        typeof hr.y === 'number' &&
-        Number.isFinite(hr.y) &&
-        typeof hr.w === 'number' &&
-        Number.isFinite(hr.w) &&
-        typeof hr.h === 'number' &&
-        Number.isFinite(hr.h) &&
-        hr.w > 0 &&
-        hr.h > 0
-    );
+    let rects = c.highlight_rects
+      .filter(
+        (hr) =>
+          hr &&
+          typeof hr.x === 'number' &&
+          Number.isFinite(hr.x) &&
+          typeof hr.y === 'number' &&
+          Number.isFinite(hr.y) &&
+          typeof hr.w === 'number' &&
+          Number.isFinite(hr.w) &&
+          typeof hr.h === 'number' &&
+          Number.isFinite(hr.h) &&
+          hr.w > 0 &&
+          hr.h > 0
+      )
+      .map((hr) => ({ x: hr.x, y: hr.y, w: hr.w, h: hr.h }));
+    if (rects.length <= 1) return rects;
+
+    let changed = true;
+    while (changed && rects.length > 1) {
+      changed = false;
+      rects.sort((a, b) => a.y - b.y || a.x - b.x);
+      const next = [];
+      for (const r of rects) {
+        let placed = false;
+        for (let i = next.length - 1; i >= 0; i -= 1) {
+          const m = next[i];
+          if (r.y - (m.y + m.h) > 0.02) continue;
+          const overlapY = Math.min(r.y + r.h, m.y + m.h) - Math.max(r.y, m.y);
+          const minH = Math.min(r.h, m.h);
+          if (overlapY < 0.45 * minH) continue;
+          const gapX = Math.max(r.x - (m.x + m.w), m.x - (r.x + r.w));
+          if (gapX <= 0.020) {
+            const x0 = Math.min(m.x, r.x);
+            const y0 = Math.min(m.y, r.y);
+            const x1 = Math.max(m.x + m.w, r.x + r.w);
+            const y1 = Math.max(m.y + m.h, r.y + r.h);
+            m.x = x0;
+            m.y = y0;
+            m.w = x1 - x0;
+            m.h = y1 - y0;
+            placed = true;
+            changed = true;
+            break;
+          }
+        }
+        if (!placed) next.push(r);
+      }
+      rects = next;
+    }
+    return rects.sort((a, b) => a.y - b.y || a.x - b.x);
   }
 
   function setCommentHoverHighlight(commentId, side, hovered) {
