@@ -596,7 +596,6 @@
           cMapUrl: new URL('./vendor/pdfjs/cmaps/', window.location.href).href,
           cMapPacked: true,
           standardFontDataUrl: new URL('./vendor/pdfjs/standard_fonts/', window.location.href).href,
-          useSystemFonts: true,
         });
         const doc = await loadingTask.promise;
         let aspectRatio = 0.707;
@@ -916,6 +915,10 @@
   function applyStageDimensions(rec, cssW, cssH, scaleFactor) {
     rec.stageEl.style.width = `${cssW}px`;
     rec.stageEl.style.height = `${cssH}px`;
+    if (rec.canvasEl) {
+      rec.canvasEl.style.width = `${cssW}px`;
+      rec.canvasEl.style.height = `${cssH}px`;
+    }
     if (scaleFactor && Number.isFinite(scaleFactor)) {
       rec.stageEl.style.setProperty('--scale-factor', String(scaleFactor));
     }
@@ -935,7 +938,7 @@
       }
       return;
     }
-    const imgUrl = `${API_BASE}/projects/${projectId}/snapshots/${rec.snap.id}/pages/${rec.pageNum}.png?dpi=180`;
+    const imgUrl = `${API_BASE}/projects/${projectId}/snapshots/${rec.snap.id}/pages/${rec.pageNum}.png?dpi=220`;
     const img = el('img', {
       className: 'old-page-img old-hidden',
       alt: t('pageLabel', { p: rec.pageNum }),
@@ -959,12 +962,46 @@
     rec.stageEl.insertBefore(img, rec.stageEl.firstChild);
   }
 
+  const IS_SAFARI_ENGINE =
+    /^((?!chrome|android).)*safari/i.test(navigator.userAgent || '');
+
+  function computeCrispOutputScale(cssW, cssH) {
+    const dpr = Math.max(window.devicePixelRatio || 1, 1);
+    const maxArea = IS_SAFARI_ENGINE ? 4096 * 4096 : 6144 * 6144;
+    const maxSide = IS_SAFARI_ENGINE ? 4096 : 8192;
+    const minTargetPxW = IS_SAFARI_ENGINE ? 1300 : 1650;
+
+    // Pick an exact integer multiple of devicePixelRatio (k * dpr) to eliminate fractional
+    // bilinear blur (e.g. 1.5 / 1.25 = 1.2x on Windows 125% displays) while ensuring
+    // narrow side-by-side two-column academic pages render at >= ~190 DPI.
+    let k = Math.min(3, Math.max(1, Math.ceil(minTargetPxW / Math.max(cssW * dpr, 1))));
+    while (k > 1) {
+      const s = k * dpr;
+      const pw = cssW * s;
+      const ph = cssH * s;
+      if (pw <= maxSide && ph <= maxSide && pw * ph <= maxArea) {
+        return { dpr, outputScale: s };
+      }
+      k -= 1;
+    }
+
+    let s = dpr;
+    const maxDim = Math.max(cssW, cssH, 1);
+    if (maxDim * s > maxSide) s = maxSide / maxDim;
+    if (cssW * s * cssH * s > maxArea) {
+      s = Math.min(s, Math.sqrt(maxArea / Math.max(cssW * cssH, 1)));
+    }
+    return { dpr, outputScale: Math.max(1, s) };
+  }
+
   async function renderPdfPage(rec) {
     if (!rec || !rec.stageEl.isConnected) return;
+    const curDpr = Math.max(window.devicePixelRatio || 1, 1);
     if (
       rec.mode === 'pdfjs' &&
       rec.renderedZoom === state.zoom &&
-      rec.renderedBaseW === state.basePageWidth
+      rec.renderedBaseW === state.basePageWidth &&
+      rec.renderedDpr === curDpr
     ) {
       return;
     }
@@ -1008,29 +1045,28 @@
 
       applyStageDimensions(rec, cssW, cssH, viewport.scale);
 
-      // HiDPI canvas rendering using window.devicePixelRatio (minimum 1.5x for sharp text & crops)
-      const dpr = window.devicePixelRatio || 1;
-      let outputScale = Math.max(dpr, 1.5);
-      const maxDim = Math.max(cssW, cssH, 1);
-      if (maxDim * outputScale > 4096) {
-        outputScale = 4096 / maxDim;
-      }
+      // Integer-DPR supersampled HiDPI canvas rendering (eliminates fractional downsampling blur)
+      const { dpr, outputScale } = computeCrispOutputScale(cssW, cssH);
 
       const nextCanvas = document.createElement('canvas');
       nextCanvas.className = 'old-page-canvas';
       nextCanvas.dataset.page = String(rec.pageNum);
       nextCanvas.dataset.side = rec.side;
-      nextCanvas.width = Math.max(1, Math.floor(cssW * outputScale));
-      nextCanvas.height = Math.max(1, Math.floor(cssH * outputScale));
+      nextCanvas.width = Math.max(1, Math.round(cssW * outputScale));
+      nextCanvas.height = Math.max(1, Math.round(cssH * outputScale));
+      nextCanvas.style.width = `${cssW}px`;
+      nextCanvas.style.height = `${cssH}px`;
 
       const ctx = nextCanvas.getContext('2d', { alpha: false });
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, nextCanvas.width, nextCanvas.height);
 
+      const scaleX = nextCanvas.width / Math.max(viewport.width, 1);
+      const scaleY = nextCanvas.height / Math.max(viewport.height, 1);
       const renderTask = page.render({
         canvasContext: ctx,
         viewport,
-        transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null,
+        transform: scaleX !== 1 || scaleY !== 1 ? [scaleX, 0, 0, scaleY, 0, 0] : null,
       });
       rec.renderTask = renderTask;
       await renderTask.promise;
@@ -1081,6 +1117,7 @@
       rec.mode = 'pdfjs';
       rec.renderedZoom = state.zoom;
       rec.renderedBaseW = state.basePageWidth;
+      rec.renderedDpr = dpr;
       rec.stageEl.dataset.renderMode = 'pdfjs';
 
       layoutStagePins(rec.commentsLayerEl);
@@ -4830,6 +4867,32 @@
     clampActiveComposerToViewport();
     scheduleResponsiveRelayout();
   });
+
+  // Re-render sharp PDF canvases when moving across displays with different DPI / scaling
+  let dprMql = null;
+  let lastObservedDpr = Math.max(window.devicePixelRatio || 1, 1);
+  function watchDevicePixelRatio() {
+    if (typeof window.matchMedia !== 'function') return;
+    if (dprMql) {
+      try {
+        dprMql.removeEventListener('change', onDprChange);
+      } catch (_) {}
+    }
+    lastObservedDpr = Math.max(window.devicePixelRatio || 1, 1);
+    dprMql = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    try {
+      dprMql.addEventListener('change', onDprChange, { once: true });
+    } catch (_) {}
+  }
+  function onDprChange() {
+    const nextDpr = Math.max(window.devicePixelRatio || 1, 1);
+    watchDevicePixelRatio();
+    if (Math.abs(nextDpr - lastObservedDpr) > 0.001 || true) {
+      lastObservedDpr = nextDpr;
+      rerenderForScaleChange();
+    }
+  }
+  watchDevicePixelRatio();
 
   // Automation / debugging handle
   window.__overleafDiff = {

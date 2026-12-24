@@ -265,7 +265,7 @@ def main() -> None:
         diff_res = pdf_diff.compute_pdf_diff_sync(
             base_pdf, head_pdf, base_hashes["page_hashes"], head_hashes["page_hashes"]
         )
-        assert diff_res["algo_version"] == "v2", f"Expected algo_version v2, got {diff_res['algo_version']}"
+        assert diff_res["algo_version"] == "v3", f"Expected algo_version v3, got {diff_res['algo_version']}"
         assert diff_res["engine"] == "pymupdf", f"Expected pymupdf engine, got {diff_res['engine']}"
         assert diff_res["summary"]["changed_pages"] == [1], f"Only page 1 should change, got {diff_res['summary']}"
         assert "2" not in diff_res["deletions_by_page"]
@@ -583,7 +583,7 @@ def main() -> None:
         n_diff = pdf_diff.compute_pdf_diff_sync(
             neurips_base, neurips_head, nb_hashes["page_hashes"], nh_hashes["page_hashes"]
         )
-        assert n_diff["algo_version"] == "v2"
+        assert n_diff["algo_version"] == "v3"
         assert n_diff["summary"]["deleted_words"] == 0, f"Expected 0 deletions on NeurIPS insert, got {n_diff['summary']}"
         assert n_diff["summary"]["inserted_words"] == len(added_line.split()), (
             f"Expected exactly {len(added_line.split())} inserted words (0 line-number false positives), got {n_diff['summary']}"
@@ -679,7 +679,7 @@ def main() -> None:
         demo_diff_21 = pdf_diff.compute_pdf_diff_sync(
             demo_v2, demo_v1, d2_hashes["page_hashes"], d1_hashes["page_hashes"]
         )
-        assert demo_diff_12["algo_version"] == "v2" and demo_diff_21["algo_version"] == "v2"
+        assert demo_diff_12["algo_version"] == "v3" and demo_diff_21["algo_version"] == "v3"
         assert demo_diff_12["summary"]["changed_pages"] == [1, 2, 3], f"Unexpected demo changed_pages: {demo_diff_12['summary']}"
         assert demo_diff_12["summary"]["visual_diff_pages"] == [1, 2, 3]
         for pkey, bars in list(demo_diff_12["deletions_by_page"].items()) + list(demo_diff_12["insertions_by_page"].items()):
@@ -687,17 +687,90 @@ def main() -> None:
                 assert r["x"] >= 0.095, f"Demo p{pkey} left ACL line num leaked: {r}"
                 assert r["x"] + r["w"] <= 0.905, f"Demo p{pkey} right ACL line num leaked: {r}"
                 assert not (r["x"] < 0.46 and (r["x"] + r["w"]) > 0.54), f"Demo p{pkey} bar bridged gutter: {r}"
-        # Verify persisted static/demo/diff_v1_v2.json and diff_v2_v1.json match algo_version v2
+        # Verify persisted static/demo/diff_v1_v2.json and diff_v2_v1.json match algo_version v3
         import json as _json
         for fname, expected in (("diff_v1_v2.json", demo_diff_12), ("diff_v2_v1.json", demo_diff_21)):
             fpath = demo_dir / fname
             assert fpath.is_file(), f"Missing demo diff JSON: {fpath}"
             loaded = _json.loads(fpath.read_text(encoding="utf-8"))
-            assert loaded.get("algo_version") == "v2", f"{fname} must use algo_version v2, got {loaded.get('algo_version')}"
-            assert loaded == expected, f"{fname} is out of sync with v2 diff engine!"
+            assert loaded.get("algo_version") == "v3", f"{fname} must use algo_version v3, got {loaded.get('algo_version')}"
+            assert loaded == expected, f"{fname} is out of sync with v3 diff engine!"
         print(
             f"[TEST] BrewFormer two-column demo regression OK: -{demo_diff_12['summary']['deleted_words']}/+{demo_diff_12['summary']['inserted_words']} words, "
-            f"visual pages={demo_diff_12['summary']['visual_diff_pages']}, algo_version=v2"
+            f"visual pages={demo_diff_12['summary']['visual_diff_pages']}, algo_version=v3"
+        )
+
+        # 12. Two-column page dominated (>60% words) by a full-width top table* + figure*
+        #     with genuine two-column prose underneath must STILL be detected as two-column!
+        _th_tmp = tempfile.TemporaryDirectory()
+        top_heavy_v1 = Path(_th_tmp.name) / "two_col_top_heavy_v1.pdf"
+        top_heavy_v2 = Path(_th_tmp.name) / "two_col_top_heavy_v2.pdf"
+
+        def _make_top_heavy_two_col(out_path: Path, include_second_float: bool, edit_left_word: str) -> None:
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            # Large full-width spanning table* at the top (>200 words across wide lines)
+            y = 50.0
+            for row in range(18):
+                line = (
+                    f"BrewModel-{row:02d}  98.{row%9}  5.{row%7}  0.0{row%5}  0.1{row%6}  "
+                    f"RoastColumnAlpha  RoastColumnBeta  PressureMetric-{row:02d}  "
+                    f"ConfidenceBound-{row:02d}  FullWidthSummaryNotesColumn"
+                )
+                page.insert_text((50, y), line, fontsize=8)
+                y += 12.0
+            if include_second_float:
+                # Extra spanning figure* caption block pushing span_word_ratio well above 0.65
+                for cap_i in range(6):
+                    cap_line = (
+                        f"Figure 3 caption line {cap_i}: comprehensive multi-panel comparison across "
+                        f"extraction pressure curves, roast profiles, and thermal stability trajectories."
+                    )
+                    page.insert_text((50, y + 10 + cap_i * 12), cap_line, fontsize=8)
+                body_top = y + 110
+            else:
+                body_top = y + 30
+
+            # Genuine two-column prose below the spanning floats
+            left_lines = [
+                f"5 Main Results and {edit_left_word} Analysis",
+                "Porous coffee beds evolve continuously as soluble",
+                "aromatics dissolve and trapped carbon dioxide",
+                "escapes under nine-bar hydraulic extraction across",
+                "light and dark roast regimes tested on multi-origin",
+                "espresso shots collected across four calibration",
+                "stations and standardized blind tasting panels.",
+            ]
+            right_lines = [
+                "Static pressure controllers rely on fixed profiles",
+                "and ignore real-time hydraulic impedance changes,",
+                "leading to severe puck channeling whenever bean",
+                "age or ambient humidity drifts beyond the initial",
+                "calibration window used during morning dial-in",
+                "across high-volume cafe deployments evaluated on",
+                "held-out seasonal harvests without manual retuning.",
+            ]
+            for i, ln in enumerate(left_lines):
+                page.insert_text((50, body_top + i * 14), ln, fontsize=9)
+            for i, ln in enumerate(right_lines):
+                page.insert_text((310, body_top + i * 14), ln, fontsize=9)
+            doc.save(str(out_path))
+            doc.close()
+
+        _make_top_heavy_two_col(top_heavy_v1, include_second_float=True, edit_left_word="Baseline")
+        _make_top_heavy_two_col(top_heavy_v2, include_second_float=False, edit_left_word="Primary")
+        th_diff = pdf_diff.compute_pdf_diff_sync(top_heavy_v1, top_heavy_v2)
+        assert th_diff["algo_version"] == "v3"
+        assert th_diff["summary"]["inserted_words"] <= 3, (
+            f"Top-heavy two-column page misclassified! Unexpected insertions: {th_diff['summary']}"
+        )
+        assert th_diff["summary"]["deleted_words"] <= 110, (
+            f"Top-heavy two-column page scrambled body text! Summary: {th_diff['summary']}"
+        )
+        _th_tmp.cleanup()
+        print(
+            f"[TEST] Top-heavy two-column page (span_ratio>0.65) OK: "
+            f"-{th_diff['summary']['deleted_words']}/+{th_diff['summary']['inserted_words']} words"
         )
 
     print("[TEST] ALL PDF DIFF UNIT TESTS PASSED!")

@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - graceful fallback to pypdfium2
 
 logger = logging.getLogger("annotator.pdf_diff")
 
-DIFF_ALGO_VERSION = "v2"
+DIFF_ALGO_VERSION = "v3"
 
 _page_render_locks: dict[str, asyncio.Lock] = {}
 _diff_compute_locks: dict[str, asyncio.Lock] = {}
@@ -633,15 +633,34 @@ def _is_two_column_page(block_infos: list[dict[str, Any]]) -> bool:
             cur_s, cur_e = s, e
     merged_ov_h += cur_e - cur_s
 
-    paired_left_words = sum(b["word_count"] for b in left_cand if b["bno"] in paired_left_ids)
-    paired_right_words = sum(b["word_count"] for b in right_cand if b["bno"] in paired_right_ids)
-    paired_left_lines = sum(b["line_count"] for b in left_cand if b["bno"] in paired_left_ids)
-    paired_right_lines = sum(b["line_count"] for b in right_cand if b["bno"] in paired_right_ids)
+    paired_left = [b for b in left_cand if b["bno"] in paired_left_ids]
+    paired_right = [b for b in right_cand if b["bno"] in paired_right_ids]
+    paired_left_words = sum(b["word_count"] for b in paired_left)
+    paired_right_words = sum(b["word_count"] for b in paired_right)
+    paired_left_lines = sum(b["line_count"] for b in paired_left)
+    paired_right_lines = sum(b["line_count"] for b in paired_right)
+    max_left_bw = max(b["bw"] for b in paired_left)
+    max_right_bw = max(b["bw"] for b in paired_right)
+
+    # Unmistakable parallel two-column prose section (e.g. ACL/IEEE page whose top 60-80%
+    # is occupied by a full-width table* and/or figure*, with genuine wide two-column prose below).
+    # Must NOT be overridden by a high span_word_ratio from the full-width table/figure above!
+    if (
+        paired_left_words >= 25
+        and paired_right_words >= 25
+        and paired_left_lines >= 4
+        and paired_right_lines >= 4
+        and merged_ov_h >= 0.06
+        and max_left_bw >= 0.25
+        and max_right_bw >= 0.25
+    ):
+        return True
 
     span_block_ratio = len(spanning) / total_blocks
     span_word_ratio = sum(b["word_count"] for b in spanning) / total_words
 
-    # Full-width spanning text dominates (e.g. single-column paper with 2-col author header or small table)
+    # Full-width spanning text dominates weak/short left-right pairs (e.g. single-column paper
+    # with a compact 2-column author header or small side-by-side caption)
     if span_word_ratio >= 0.55 or (span_block_ratio >= 0.55 and span_word_ratio >= 0.40):
         return False
 
