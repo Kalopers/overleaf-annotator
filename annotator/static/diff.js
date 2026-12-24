@@ -729,7 +729,12 @@
   function applyStaticI18n() {
     document.title = `${state.projectName ? `${state.projectName} · ` : ''}${t('pageTitle')}`;
     if (isDemoMode) {
-      backToProjectLink.classList.add('old-hidden');
+      backToProjectLink.classList.remove('old-hidden');
+      backToProjectLink.textContent = 'GitHub ↗';
+      backToProjectLink.href = 'https://github.com/Kalopers/overleaf-annotator';
+      backToProjectLink.target = '_blank';
+      backToProjectLink.rel = 'noopener noreferrer';
+      backToProjectLink.title = 'Open GitHub repository';
       if (demoBadge) {
         demoBadge.classList.remove('old-hidden');
         demoBadge.textContent = t('demoBadge');
@@ -4395,7 +4400,9 @@
       return;
     }
 
-    backToProjectLink.href = `/project/${encodeURIComponent(projectId)}`;
+    if (!isDemoMode) {
+      backToProjectLink.href = `/project/${encodeURIComponent(projectId)}`;
+    }
     mineOnlyChk.checked = state.mineOnly;
     applyStaticI18n();
     applyLayerToggles();

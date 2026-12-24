@@ -1,0 +1,79 @@
+name: Deploy Interactive PDF Diff Demo
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "annotator/static/diff.html"
+      - "annotator/static/diff.css"
+      - "annotator/static/diff.js"
+      - "annotator/static/demo/**"
+      - "annotator/static/vendor/**"
+      - ".github/workflows/deploy-demo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Assemble static demo bundle
+        run: |
+          mkdir -p _site
+          cp annotator/static/diff.html annotator/static/diff.css annotator/static/diff.js _site/
+          cp -r annotator/static/vendor _site/vendor
+          cp -r annotator/static/demo _site/demo
+          touch _site/.nojekyll
+          cat << 'HTML' > _site/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>Overleaf Annotator · Interactive PDF Diff Demo</title>
+            <meta http-equiv="refresh" content="0; url=./diff.html?demo=1" />
+            <script>
+              (function () {
+                var p = new URLSearchParams(window.location.search);
+                p.set('demo', '1');
+                window.location.replace('./diff.html?' + p.toString() + window.location.hash);
+              })();
+            </script>
+          </head>
+          <body style="font-family:system-ui,-apple-system,sans-serif;padding:2rem;color:#334155;">
+            <p>Loading Overleaf Annotator Interactive PDF Diff Demo…
+              <a href="./diff.html?demo=1">Open Demo</a>
+            </p>
+          </body>
+          </html>
+          HTML
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
