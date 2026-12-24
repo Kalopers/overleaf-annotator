@@ -3049,8 +3049,59 @@
     }
   }
 
+  function normalizeTextHighlightRects(rawRects) {
+    if (!Array.isArray(rawRects) || rawRects.length === 0) return [];
+    const valid = rawRects
+      .filter(
+        (r) =>
+          r &&
+          typeof r.x === 'number' &&
+          Number.isFinite(r.x) &&
+          typeof r.y === 'number' &&
+          Number.isFinite(r.y) &&
+          typeof r.w === 'number' &&
+          Number.isFinite(r.w) &&
+          typeof r.h === 'number' &&
+          Number.isFinite(r.h) &&
+          r.w > 0 &&
+          r.h > 0
+      )
+      .map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }))
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+    if (valid.length <= 1) return valid;
+
+    // Merge adjacent / overlapping fragments on the same horizontal text line
+    const merged = [];
+    for (const r of valid) {
+      let placed = false;
+      for (let i = merged.length - 1; i >= Math.max(0, merged.length - 6); i -= 1) {
+        const m = merged[i];
+        const overlapY = Math.min(r.y + r.h, m.y + m.h) - Math.max(r.y, m.y);
+        const minH = Math.min(r.h, m.h);
+        if (overlapY < 0.45 * minH) continue;
+        const gapX = Math.max(r.x - (m.x + m.w), m.x - (r.x + r.w));
+        if (gapX <= 0.008) {
+          const x0 = Math.min(m.x, r.x);
+          const y0 = Math.min(m.y, r.y);
+          const x1 = Math.max(m.x + m.w, r.x + r.w);
+          const y1 = Math.max(m.y + m.h, r.y + r.h);
+          m.x = x0;
+          m.y = y0;
+          m.w = x1 - x0;
+          m.h = y1 - y0;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) merged.push({ ...r });
+    }
+    return merged.sort((a, b) => a.y - b.y || a.x - b.x);
+  }
+
   function buildBoxPinElement(c, containerEl, zIndex, makeDrawCtx, opts = {}) {
     const relocated = Boolean(opts && opts.relocated);
+    const isTextSegment = Boolean(opts && opts.isTextSegment);
+    const showTag = !opts || opts.showTag !== false;
     const renderBbox = (opts && opts.bbox) || c.bbox;
     const stale =
       !relocated &&
@@ -3061,24 +3112,27 @@
 
     const isPrivate = c.visibility === 'private';
 
-    const tagEl = el('div', {
-      className: 'ola-box-tag ola-tag-tl',
-      dataset: { tagPos: 'tl' },
-      text: c.short_id,
-    });
+    const tagEl = showTag
+      ? el('div', {
+          className: 'ola-box-tag ola-tag-tl',
+          dataset: { tagPos: 'tl' },
+          text: c.short_id,
+        })
+      : null;
 
     const badgeNote = relocated ? ` (${t('relocatedBuild')})` : stale ? ` (${t('staleBuild')})` : '';
 
     const pin = el(
       'div',
       {
-        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${isPrivate ? ' ola-box-private' : ''}${relocated ? ' ola-box-relocated' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
+        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${isTextSegment ? ' ola-box-text-seg' : ''}${isPrivate ? ' ola-box-private' : ''}${relocated ? ' ola-box-relocated' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
         dataset: {
           commentId: c.id,
           shortId: c.short_id,
           visibility: c.visibility || 'public',
           stale: stale ? '1' : '0',
           relocated: relocated ? '1' : '0',
+          textSeg: isTextSegment ? '1' : '0',
         },
         title: `[${c.short_id}]${badgeNote} ${c.comment}`,
         style: { zIndex: String(zIndex) },
@@ -3187,8 +3241,16 @@
       const stale = isStalePdfComment(c);
       if (!stale) {
         if (state.relocatedMap.delete(c.id)) relocChanged = true;
-        if (c.bbox) {
-          itemsToRender.push({ comment: c, bbox: c.bbox, relocated: false });
+        const hlRects =
+          c.target_type === 'pdf_text' ? normalizeTextHighlightRects(c.highlight_rects) : [];
+        const fallbackBbox = c.bbox || (hlRects.length ? hlRects[0] : null);
+        if (fallbackBbox) {
+          itemsToRender.push({
+            comment: c,
+            bbox: fallbackBbox,
+            highlightRects: hlRects,
+            relocated: false,
+          });
         }
         continue;
       }
@@ -3196,6 +3258,7 @@
       if (c.target_type === 'pdf_text' && c.quote && textLen > 0) {
         const reloc = relocateStalePdfText(pageEl, c);
         if (reloc && reloc.bbox) {
+          const hlRects = normalizeTextHighlightRects(reloc.highlightRects);
           const prev = state.relocatedMap.get(c.id);
           if (
             !prev ||
@@ -3204,10 +3267,20 @@
             Math.abs(prev.bbox.x - reloc.bbox.x) > 0.001 ||
             Math.abs(prev.bbox.y - reloc.bbox.y) > 0.001
           ) {
-            state.relocatedMap.set(c.id, { page: pageNum, bbox: reloc.bbox, pageHash: curPageHash });
+            state.relocatedMap.set(c.id, {
+              page: pageNum,
+              bbox: reloc.bbox,
+              highlightRects: hlRects,
+              pageHash: curPageHash,
+            });
             relocChanged = true;
           }
-          itemsToRender.push({ comment: c, bbox: reloc.bbox, relocated: true });
+          itemsToRender.push({
+            comment: c,
+            bbox: reloc.bbox,
+            highlightRects: hlRects,
+            relocated: true,
+          });
           continue;
         }
       }
@@ -3220,22 +3293,29 @@
 
     // Keep relocated pins beneath fresh pins, and within each tier sort by inverse area
     // so smaller nested boxes always stay clickable on top!
+    const calcItemArea = (item) => {
+      if (item.highlightRects && item.highlightRects.length > 0) {
+        return item.highlightRects.reduce((sum, r) => sum + r.w * r.h, 0);
+      }
+      return (item.bbox.w || 0) * (item.bbox.h || 0);
+    };
     itemsToRender.sort((a, b) => {
       const tierA = a.relocated ? 0 : 1;
       const tierB = b.relocated ? 0 : 1;
       if (tierA !== tierB) return tierA - tierB;
-      const areaA = (a.bbox.w || 0) * (a.bbox.h || 0);
-      const areaB = (b.bbox.w || 0) * (b.bbox.h || 0);
-      return areaB - areaA || String(a.comment.short_id).localeCompare(String(b.comment.short_id));
+      return calcItemArea(b) - calcItemArea(a) || String(a.comment.short_id).localeCompare(String(b.comment.short_id));
     });
 
     const sig =
       `iso:${state.isolationMode ? 1 : 0}|h:${curPageHash}|hl:${state.currentPageHashesLoaded ? 1 : 0}|b:${state.compileMeta.buildId || ''}|tl:${textLen}|` +
       itemsToRender
-        .map(
-          (item) =>
-            `${item.comment.id}:${item.comment.short_id}:${item.comment.visibility || 'public'}:r${item.relocated ? 1 : 0}:${item.bbox.x.toFixed(3)},${item.bbox.y.toFixed(3)},${item.bbox.w.toFixed(3)},${item.bbox.h.toFixed(3)}:${state.flashingCommentId === item.comment.id ? 1 : 0}`
-        )
+        .map((item) => {
+          const segSig =
+            item.highlightRects && item.highlightRects.length > 0
+              ? `s${item.highlightRects.length}:${item.highlightRects[0].x.toFixed(3)},${item.highlightRects[0].y.toFixed(3)}`
+              : 's0';
+          return `${item.comment.id}:${item.comment.short_id}:${item.comment.visibility || 'public'}:r${item.relocated ? 1 : 0}:${segSig}:${item.bbox.x.toFixed(3)},${item.bbox.y.toFixed(3)},${item.bbox.w.toFixed(3)},${item.bbox.h.toFixed(3)}:${state.flashingCommentId === item.comment.id ? 1 : 0}`;
+        })
         .join('|');
     if (layer.dataset.renderSig === sig) {
       applySpotlightClasses();
@@ -3262,11 +3342,24 @@
     };
 
     itemsToRender.forEach((item, idx) => {
-      const pin = buildBoxPinElement(item.comment, layer, 10 + idx, makePdfDrawCtx, {
-        bbox: item.bbox,
-        relocated: item.relocated,
-      });
-      layer.appendChild(pin);
+      if (item.comment.target_type === 'pdf_text' && item.highlightRects && item.highlightRects.length > 0) {
+        // Render tight per-line highlight segments (no enclosing union bbox covering unhighlighted words)
+        item.highlightRects.forEach((segRect, segIdx) => {
+          const pin = buildBoxPinElement(item.comment, layer, 10 + idx, makePdfDrawCtx, {
+            bbox: segRect,
+            relocated: item.relocated,
+            isTextSegment: true,
+            showTag: segIdx === 0,
+          });
+          layer.appendChild(pin);
+        });
+      } else {
+        const pin = buildBoxPinElement(item.comment, layer, 10 + idx, makePdfDrawCtx, {
+          bbox: item.bbox,
+          relocated: item.relocated,
+        });
+        layer.appendChild(pin);
+      }
     });
 
     layoutContainerTags(layer);
