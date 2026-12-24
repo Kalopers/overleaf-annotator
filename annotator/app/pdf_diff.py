@@ -22,7 +22,7 @@ from .config import (
     SNAPSHOTS_DIR,
 )
 from .db import list_pdf_snapshots, upsert_pdf_snapshot
-from .pdf_hd import _compute_pdf_hashes_sync, _load_cached_hashes
+from .pdf_hd import PDFIUM_LOCK, _compute_pdf_hashes_sync, _load_cached_hashes
 from .storage import ensure_valid_project_id
 
 try:
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - graceful fallback to pypdfium2
 
 logger = logging.getLogger("annotator.pdf_diff")
 
-DIFF_ALGO_VERSION = "v1"
+DIFF_ALGO_VERSION = "v2"
 
 _page_render_locks: dict[str, asyncio.Lock] = {}
 _diff_compute_locks: dict[str, asyncio.Lock] = {}
@@ -160,19 +160,20 @@ def _inspect_pdf_basic_sync(pdf_path: Path) -> Optional[tuple[int, float, float]
                 return n, float(r.width), float(r.height)
             finally:
                 doc.close()
-        pdf = pdfium.PdfDocument(str(pdf_path))
-        try:
-            n = len(pdf)
-            if n < 1:
-                return None
-            page = pdf[0]
+        with PDFIUM_LOCK:
+            pdf = pdfium.PdfDocument(str(pdf_path))
             try:
-                pw, ph = page.get_size()
-                return n, float(pw), float(ph)
+                n = len(pdf)
+                if n < 1:
+                    return None
+                page = pdf[0]
+                try:
+                    pw, ph = page.get_size()
+                    return n, float(pw), float(ph)
+                finally:
+                    page.close()
             finally:
-                page.close()
-        finally:
-            pdf.close()
+                pdf.close()
     except Exception:
         return None
 
@@ -295,32 +296,33 @@ def _prune_page_render_cache() -> None:
 
 
 def _render_page_png_sync(pdf_path: Path, page_num: int, dpi: int, dest_path: Path) -> None:
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
-        total = len(pdf)
-        if page_num < 1 or page_num > total:
-            raise ValueError(f"Page {page_num} out of bounds (1..{total})")
-        page = pdf[page_num - 1]
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
         try:
-            pw, ph = page.get_size()
-            scale = float(dpi) / 72.0
-            max_est = max(pw * scale, ph * scale, 1.0)
-            if max_est > 2600.0:
-                scale *= 2600.0 / max_est
-            bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+            total = len(pdf)
+            if page_num < 1 or page_num > total:
+                raise ValueError(f"Page {page_num} out of bounds (1..{total})")
+            page = pdf[page_num - 1]
             try:
-                img = bitmap.to_pil().convert("RGB")
+                pw, ph = page.get_size()
+                scale = float(dpi) / 72.0
+                max_est = max(pw * scale, ph * scale, 1.0)
+                if max_est > 2600.0:
+                    scale *= 2600.0 / max_est
+                bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+                try:
+                    img = bitmap.to_pil().convert("RGB")
+                finally:
+                    bitmap.close()
             finally:
-                bitmap.close()
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest_path.with_name(f".{dest_path.name}.tmp")
-            img.save(tmp, format="PNG", compress_level=1)
-            tmp.replace(dest_path)
-            _prune_page_render_cache()
+                page.close()
         finally:
-            page.close()
-    finally:
-        pdf.close()
+            pdf.close()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest_path.with_name(f".{dest_path.name}.tmp")
+    img.save(tmp, format="PNG", compress_level=1)
+    tmp.replace(dest_path)
+    _prune_page_render_cache()
 
 
 async def render_snapshot_page_png(
@@ -359,35 +361,310 @@ def _normalize_word(raw: str) -> str:
     return (raw or "").translate(_LIGATURE_TRANS).strip()
 
 
-def _is_filtered_margin_or_page_num(
-    word: str,
-    nx0: float,
-    ny0: float,
-    nx1: float,
-    ny1: float,
-) -> bool:
-    w = word.strip()
-    if not w:
+def _has_alpha(text: str) -> bool:
+    return any(ch.isalpha() for ch in text)
+
+
+def _count_distinct_vertical_rows(items: list[dict[str, Any]], min_sep: float = 0.006) -> int:
+    if not items:
+        return 0
+    ymids = sorted((w["y0"] + w["y1"]) * 0.5 for w in items)
+    rows = 1
+    last_y = ymids[0]
+    for y in ymids[1:]:
+        if y - last_y >= min_sep:
+            rows += 1
+            last_y = y
+    return rows
+
+
+def _find_aligned_margin_column_indices(
+    page_words: list[dict[str, Any]],
+    cand_indices: list[int],
+    x_tol: float = 0.025,
+    min_rows: int = 4,
+) -> set[int]:
+    """Identify indices belonging to a vertically aligned margin line-number column."""
+    if len(cand_indices) < min_rows:
+        return set()
+    matched: set[int] = set()
+    for key in ("x1", "x0"):
+        vals = sorted((page_words[idx][key], idx) for idx in cand_indices)
+        n = len(vals)
+        right = 0
+        for left in range(n):
+            anchor_val = vals[left][0]
+            while right < n and vals[right][0] - anchor_val <= x_tol:
+                right += 1
+            if right - left >= min_rows:
+                win_indices = [vals[k][1] for k in range(left, right)]
+                if _count_distinct_vertical_rows([page_words[i] for i in win_indices]) >= min_rows:
+                    matched.update(win_indices)
+    return matched
+
+
+def _filter_page_margin_and_page_nums(page_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Adaptively filter venue review line numbers (ACL / NeurIPS / ICLR) and standalone
+    header/footer page numbers (centered or corner) using the page's non-numeric body envelope."""
+    if not page_words:
+        return []
+
+    # 1. Estimate body horizontal envelope (body_x0, body_x1) from non-pure-digit body words.
+    body_words = [
+        w
+        for w in page_words
+        if not _MARGIN_LINE_NUM_RE.match(w["text"])
+        and w["y1"] >= 0.055
+        and w["y0"] <= 0.91
+        and w["x1"] >= 0.05
+        and w["x0"] <= 0.95
+    ]
+    if not body_words:
+        body_words = [w for w in page_words if not _MARGIN_LINE_NUM_RE.match(w["text"])]
+
+    has_body = bool(body_words)
+    if has_body:
+        body_x0 = min(w["x0"] for w in body_words)
+        body_x1 = max(w["x1"] for w in body_words)
+    else:
+        body_x0 = 0.095
+        body_x1 = 0.905
+
+    removed: set[int] = set()
+
+    # 2. Adaptive margin line-number column detection: strictly outside body envelope
+    #    (nx1 < body_x0 - 0.008 and nx1 < 0.24, or nx0 > body_x1 + 0.008 and nx0 > 0.76)
+    #    and vertically aligned (>= 4 pure digits concentrated horizontally).
+    if has_body:
+        left_cands = [
+            i
+            for i, w in enumerate(page_words)
+            if _MARGIN_LINE_NUM_RE.match(w["text"]) and w["x1"] < body_x0 - 0.008 and w["x1"] < 0.24
+        ]
+        right_cands = [
+            i
+            for i, w in enumerate(page_words)
+            if _MARGIN_LINE_NUM_RE.match(w["text"]) and w["x0"] > body_x1 + 0.008 and w["x0"] > 0.76
+        ]
+        removed.update(_find_aligned_margin_column_indices(page_words, left_cands))
+        removed.update(_find_aligned_margin_column_indices(page_words, right_cands))
+
+    # 3. Narrow outer-margin safety fallback (for short last pages with < 4 lines)
+    for i, w in enumerate(page_words):
+        if i in removed:
+            continue
+        text = w["text"]
+        if not _MARGIN_LINE_NUM_RE.match(text):
+            continue
+        outside_left = (not has_body) or (w["x1"] < body_x0 - 0.004)
+        outside_right = (not has_body) or (w["x0"] > body_x1 + 0.004)
+        if _THREE_DIGIT_RE.match(text) and (
+            (w["x1"] < 0.095 and outside_left) or (w["x0"] > 0.905 and outside_right)
+        ):
+            removed.add(i)
+        elif (w["x1"] < 0.082 and outside_left) or (w["x0"] > 0.918 and outside_right):
+            removed.add(i)
+
+    # 4. Header/footer standalone page numbers (centered or corner), only when the line
+    #    contains no alphabetic body words (avoids killing titles or section headings).
+    alpha_words = [
+        (i, w) for i, w in enumerate(page_words) if i not in removed and _has_alpha(w["text"])
+    ]
+    for i, w in enumerate(page_words):
+        if i in removed:
+            continue
+        if not _PAGE_NUM_RE.match(w["text"]):
+            continue
+        in_footer = w["y0"] > 0.91
+        in_header = w["y1"] < 0.055
+        if not (in_footer or in_header):
+            continue
+        cx = (w["x0"] + w["x1"]) * 0.5
+        is_centered = 0.45 < cx < 0.55
+        is_corner = w["x1"] < 0.20 or w["x0"] > 0.80
+        if not (is_centered or is_corner):
+            continue
+
+        wh = max(w["y1"] - w["y0"], 1e-4)
+        wcy = (w["y0"] + w["y1"]) * 0.5
+        has_same_line_alpha = False
+        for j, o in alpha_words:
+            if j == i:
+                continue
+            oh = max(o["y1"] - o["y0"], 1e-4)
+            ov = min(w["y1"], o["y1"]) - max(w["y0"], o["y0"])
+            ocy = (o["y0"] + o["y1"]) * 0.5
+            if ov >= 0.30 * min(wh, oh) or abs(wcy - ocy) <= 0.50 * max(wh, oh):
+                has_same_line_alpha = True
+                break
+        if not has_same_line_alpha:
+            removed.add(i)
+
+    return [w for i, w in enumerate(page_words) if i not in removed]
+
+
+def _group_words_into_line_bands(raw_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group page words into vertically overlapping horizontal line bands using width-weighted
+    reference baselines so subscripts/superscripts stay on their parent line without merging
+    adjacent lines."""
+    if not raw_words:
+        return []
+    sorted_ws = sorted(
+        raw_words,
+        key=lambda w: ((w["y0"] + w["y1"]) * 0.5, w["y0"], w["x0"], w.get("widx", 0)),
+    )
+    bands: list[dict[str, Any]] = []
+    for w in sorted_ws:
+        wh = max(w["y1"] - w["y0"], 1e-4)
+        weight = max(w["x1"] - w["x0"], 0.005)
+        best_band: Optional[dict[str, Any]] = None
+        best_ratio = 0.0
+        for b in reversed(bands[-8:]):
+            bh = max(b["ref_y1"] - b["ref_y0"], 1e-4)
+            ov = min(w["y1"], b["ref_y1"]) - max(w["y0"], b["ref_y0"])
+            if ov <= 0:
+                continue
+            ratio = ov / min(wh, bh)
+            if ratio >= 0.35 and ratio > best_ratio:
+                best_ratio = ratio
+                best_band = b
+        if best_band is not None:
+            best_band["words"].append(w)
+            best_band["w_sum"] += weight
+            best_band["y0_wsum"] += w["y0"] * weight
+            best_band["y1_wsum"] += w["y1"] * weight
+            best_band["ref_y0"] = best_band["y0_wsum"] / best_band["w_sum"]
+            best_band["ref_y1"] = best_band["y1_wsum"] / best_band["w_sum"]
+            best_band["min_x0"] = min(best_band["min_x0"], w["x0"])
+        else:
+            bands.append(
+                {
+                    "words": [w],
+                    "w_sum": weight,
+                    "y0_wsum": w["y0"] * weight,
+                    "y1_wsum": w["y1"] * weight,
+                    "ref_y0": w["y0"],
+                    "ref_y1": w["y1"],
+                    "min_x0": w["x0"],
+                }
+            )
+    bands.sort(key=lambda b: (b["ref_y0"], b["min_x0"]))
+    return bands
+
+
+def _order_words_single_column(raw_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order words on a single-column page in natural reading order (top-to-bottom by line band,
+    left-to-right within each band)."""
+    ordered: list[dict[str, Any]] = []
+    for band in _group_words_into_line_bands(raw_words):
+        ws = band["words"]
+        ws.sort(key=lambda w: (w["x0"], w["y0"], w.get("widx", 0)))
+        ordered.extend(ws)
+    return ordered
+
+
+def _is_two_column_page(block_infos: list[dict[str, Any]]) -> bool:
+    """Detect whether a page genuinely uses a two-column layout vs. single-column layout.
+
+    Evaluates both the ratio of full-width/center-crossing spanning blocks ([0.47, 0.53] or
+    width > 0.45) and the presence of vertically overlapping strict-left (bx1 <= 0.51) and
+    strict-right (bx0 >= 0.49) substantial body column pairs.
+    """
+    if len(block_infos) < 2:
+        return False
+
+    total_blocks = len(block_infos)
+    total_words = sum(b["word_count"] for b in block_infos)
+    if total_words < 6:
+        return False
+
+    spanning: list[dict[str, Any]] = []
+    strict_left: list[dict[str, Any]] = []
+    strict_right: list[dict[str, Any]] = []
+
+    for b in block_infos:
+        if b["bw"] > 0.45 or (b["bx0"] < 0.47 and b["bx1"] > 0.53):
+            spanning.append(b)
+        elif b["bx1"] <= 0.51:
+            strict_left.append(b)
+        elif b["bx0"] >= 0.49:
+            strict_right.append(b)
+
+    # Ignore single-token narrow right/left tags (e.g. equation numbers "(1)", "[2]")
+    left_cand = [b for b in strict_left if b["word_count"] >= 2 or b["bw"] >= 0.08]
+    right_cand = [b for b in strict_right if b["word_count"] >= 2 or b["bw"] >= 0.08]
+    if not left_cand or not right_cand:
+        return False
+
+    overlap_pairs = 0
+    paired_left_ids: set[int] = set()
+    paired_right_ids: set[int] = set()
+    overlap_intervals: list[tuple[float, float]] = []
+
+    for lb in left_cand:
+        lh = max(lb["by1"] - lb["by0"], 1e-4)
+        for rb in right_cand:
+            rh = max(rb["by1"] - rb["by0"], 1e-4)
+            ov_y0 = max(lb["by0"], rb["by0"])
+            ov_y1 = min(lb["by1"], rb["by1"])
+            ov = ov_y1 - ov_y0
+            if ov >= max(0.002, 0.25 * min(lh, rh)):
+                overlap_pairs += 1
+                paired_left_ids.add(lb["bno"])
+                paired_right_ids.add(rb["bno"])
+                overlap_intervals.append((ov_y0, ov_y1))
+
+    if overlap_pairs == 0:
+        return False
+
+    # Right column of a real two-column layout begins close to the center gutter (not far-right notes)
+    min_right_x0 = min(b["bx0"] for b in right_cand if b["bno"] in paired_right_ids)
+    if min_right_x0 > 0.62:
+        return False
+
+    overlap_intervals.sort()
+    merged_ov_h = 0.0
+    cur_s, cur_e = overlap_intervals[0]
+    for s, e in overlap_intervals[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            merged_ov_h += cur_e - cur_s
+            cur_s, cur_e = s, e
+    merged_ov_h += cur_e - cur_s
+
+    paired_left_words = sum(b["word_count"] for b in left_cand if b["bno"] in paired_left_ids)
+    paired_right_words = sum(b["word_count"] for b in right_cand if b["bno"] in paired_right_ids)
+    paired_left_lines = sum(b["line_count"] for b in left_cand if b["bno"] in paired_left_ids)
+    paired_right_lines = sum(b["line_count"] for b in right_cand if b["bno"] in paired_right_ids)
+
+    span_block_ratio = len(spanning) / total_blocks
+    span_word_ratio = sum(b["word_count"] for b in spanning) / total_words
+
+    # Full-width spanning text dominates (e.g. single-column paper with 2-col author header or small table)
+    if span_word_ratio >= 0.55 or (span_block_ratio >= 0.55 and span_word_ratio >= 0.40):
+        return False
+
+    if overlap_pairs >= 2 and paired_left_words >= 6 and paired_right_words >= 6 and merged_ov_h >= 0.025:
         return True
-    cx = (nx0 + nx1) * 0.5
-    # ACL / venue review line numbers in extreme left/right margins (e.g. 001..999 or 1000+)
-    if (nx1 < 0.095 or nx0 > 0.905) and _THREE_DIGIT_RE.match(w):
-        return True
-    if (nx1 < 0.082 or nx0 > 0.918) and _MARGIN_LINE_NUM_RE.match(w):
-        return True
-    # Centered footer (or top header) page numbers
-    if ny0 > 0.91 and 0.45 < cx < 0.55 and _PAGE_NUM_RE.match(w):
-        return True
-    if ny1 < 0.055 and 0.45 < cx < 0.55 and _PAGE_NUM_RE.match(w):
+    if (
+        overlap_pairs >= 1
+        and paired_left_lines >= 2
+        and paired_right_lines >= 2
+        and paired_left_words >= 8
+        and paired_right_words >= 8
+        and merged_ov_h >= 0.03
+    ):
         return True
     return False
 
 
 def _order_words_two_column(raw_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order page words in natural reading order for both single- and two-column papers.
+    """Order page words in natural reading order with automatic single- vs. two-column detection.
 
-    Full-width spanning blocks (w > 0.45 or crossing [0.46, 0.54]) partition the page
-    into vertical bands; within each band, left-column blocks precede right-column blocks.
+    Single-column pages are strictly ordered top-to-bottom by line band (left-to-right within
+    each band) without splitting at x=0.50. Two-column pages partition full-width spanning
+    blocks into vertical bands and read left column before right column inside each band.
     """
     if not raw_words:
         return []
@@ -396,16 +673,41 @@ def _order_words_two_column(raw_words: list[dict[str, Any]]) -> list[dict[str, A
     for item in raw_words:
         blocks.setdefault(int(item["block"]), []).append(item)
 
-    spanning: list[tuple[float, float, int]] = []
-    left_col: list[tuple[float, float, int]] = []
-    right_col: list[tuple[float, float, int]] = []
-
+    block_infos: list[dict[str, Any]] = []
     for bno, items in blocks.items():
         bx0 = min(w["x0"] for w in items)
         by0 = min(w["y0"] for w in items)
         bx1 = max(w["x1"] for w in items)
         by1 = max(w["y1"] for w in items)
-        bw = bx1 - bx0
+        block_infos.append(
+            {
+                "bno": bno,
+                "bx0": bx0,
+                "by0": by0,
+                "bx1": bx1,
+                "by1": by1,
+                "bw": bx1 - bx0,
+                "word_count": len(items),
+                "line_count": max(1, len({w["line"] for w in items})),
+            }
+        )
+
+    if not _is_two_column_page(block_infos):
+        return _order_words_single_column(raw_words)
+
+    spanning: list[tuple[float, float, int]] = []
+    left_col: list[tuple[float, float, int]] = []
+    right_col: list[tuple[float, float, int]] = []
+
+    for info in block_infos:
+        bx0, by0, bx1, by1, bw, bno = (
+            info["bx0"],
+            info["by0"],
+            info["bx1"],
+            info["by1"],
+            info["bw"],
+            info["bno"],
+        )
         bcx = (bx0 + bx1) * 0.5
 
         if bw > 0.45 or (bx0 < 0.46 and bx1 > 0.54):
@@ -456,6 +758,38 @@ def _order_words_two_column(raw_words: list[dict[str, Any]]) -> list[dict[str, A
             ordered.extend(_sort_block_words(bno))
 
     return ordered
+
+
+def _segment_pypdfium2_words(page_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group pypdfium2 words into natural horizontal line segments without hardcoding x < 0.5.
+
+    Splits a line into separate column segments only at wide horizontal gaps (> 0.045) or
+    a clear center-gutter gap (>= 0.022 spanning x ~ 0.50).
+    """
+    if not page_words:
+        return []
+    segmented: list[dict[str, Any]] = []
+    seg_id = 0
+    for band in _group_words_into_line_bands(page_words):
+        ws = sorted(band["words"], key=lambda w: (w["x0"], w["y0"], w.get("widx", 0)))
+        widx = 0
+        prev: Optional[dict[str, Any]] = None
+        for w in ws:
+            if prev is not None:
+                gap_x = w["x0"] - prev["x1"]
+                crosses_gutter = prev["x1"] <= 0.515 and w["x0"] >= 0.485 and gap_x >= 0.022
+                if gap_x > 0.045 or crosses_gutter:
+                    seg_id += 1
+                    widx = 0
+            seg_word = dict(w)
+            seg_word["block"] = seg_id
+            seg_word["line"] = 0
+            seg_word["widx"] = widx
+            segmented.append(seg_word)
+            widx += 1
+            prev = w
+        seg_id += 1
+    return segmented
 
 
 def _merge_hyphenated_tokens(ordered_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -528,8 +862,6 @@ def _extract_words_fitz(pdf_path: Path, page_indices: list[int]) -> tuple[list[d
                 if nx1 <= nx0 or ny1 <= ny0:
                     continue
                 page_raw_rects.append((nx0, ny0, nx1, ny1))
-                if _is_filtered_margin_or_page_num(norm_w, nx0, ny0, nx1, ny1):
-                    continue
                 page_words.append(
                     {
                         "page": pno,
@@ -545,7 +877,8 @@ def _extract_words_fitz(pdf_path: Path, page_indices: list[int]) -> tuple[list[d
                 )
 
             raw_rects_by_page[pno] = page_raw_rects
-            ordered = _order_words_two_column(page_words)
+            filtered_words = _filter_page_margin_and_page_nums(page_words)
+            ordered = _order_words_two_column(filtered_words)
             all_tokens.extend(_merge_hyphenated_tokens(ordered))
     finally:
         doc.close()
@@ -554,91 +887,90 @@ def _extract_words_fitz(pdf_path: Path, page_indices: list[int]) -> tuple[list[d
 
 def _extract_words_pypdfium2(pdf_path: Path, page_indices: list[int]) -> tuple[list[dict[str, Any]], dict[int, list[tuple[float, float, float, float]]]]:
     """Fallback word + bbox extractor using pypdfium2 if fitz is unavailable."""
-    pdf = pdfium.PdfDocument(str(pdf_path))
     all_tokens: list[dict[str, Any]] = []
     raw_rects_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
-    try:
-        total = len(pdf)
-        for pno in page_indices:
-            if pno < 1 or pno > total:
-                continue
-            page = pdf[pno - 1]
-            try:
-                pw, ph = page.get_size()
-                pw = max(float(pw), 1.0)
-                ph = max(float(ph), 1.0)
-                textpage = page.get_textpage()
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        try:
+            total = len(pdf)
+            for pno in page_indices:
+                if pno < 1 or pno > total:
+                    continue
+                page = pdf[pno - 1]
                 try:
-                    nchars = textpage.count_chars()
-                    page_words: list[dict[str, Any]] = []
-                    page_raw_rects: list[tuple[float, float, float, float]] = []
-                    cur_chars: list[str] = []
-                    cur_box: Optional[list[float]] = None
-                    wseq = 0
+                    pw, ph = page.get_size()
+                    pw = max(float(pw), 1.0)
+                    ph = max(float(ph), 1.0)
+                    textpage = page.get_textpage()
+                    try:
+                        nchars = textpage.count_chars()
+                        page_words: list[dict[str, Any]] = []
+                        page_raw_rects: list[tuple[float, float, float, float]] = []
+                        cur_chars: list[str] = []
+                        cur_box: Optional[list[float]] = None
+                        wseq = 0
 
-                    def _flush_word() -> None:
-                        nonlocal cur_chars, cur_box, wseq
-                        if not cur_chars or cur_box is None:
+                        def _flush_word() -> None:
+                            nonlocal cur_chars, cur_box, wseq
+                            if not cur_chars or cur_box is None:
+                                cur_chars = []
+                                cur_box = None
+                                return
+                            word = _normalize_word("".join(cur_chars))
+                            nx0, ny0, nx1, ny1 = cur_box
                             cur_chars = []
                             cur_box = None
-                            return
-                        word = _normalize_word("".join(cur_chars))
-                        nx0, ny0, nx1, ny1 = cur_box
-                        cur_chars = []
-                        cur_box = None
-                        if not word or nx1 <= nx0 or ny1 <= ny0:
-                            return
-                        page_raw_rects.append((nx0, ny0, nx1, ny1))
-                        if _is_filtered_margin_or_page_num(word, nx0, ny0, nx1, ny1):
-                            return
-                        col_block = 0 if (nx0 + nx1) * 0.5 < 0.5 else 1
-                        line_bucket = int(ny0 * 80)
-                        page_words.append(
-                            {
-                                "page": pno,
-                                "x0": nx0,
-                                "y0": ny0,
-                                "x1": nx1,
-                                "y1": ny1,
-                                "text": word,
-                                "block": col_block,
-                                "line": line_bucket,
-                                "widx": wseq,
-                            }
-                        )
-                        wseq += 1
+                            if not word or nx1 <= nx0 or ny1 <= ny0:
+                                return
+                            page_raw_rects.append((nx0, ny0, nx1, ny1))
+                            page_words.append(
+                                {
+                                    "page": pno,
+                                    "x0": nx0,
+                                    "y0": ny0,
+                                    "x1": nx1,
+                                    "y1": ny1,
+                                    "text": word,
+                                    "block": 0,
+                                    "line": 0,
+                                    "widx": wseq,
+                                }
+                            )
+                            wseq += 1
 
-                    for ci in range(nchars):
-                        ch = textpage.get_text_range(ci, 1)
-                        if not ch or ch.isspace():
-                            _flush_word()
-                            continue
-                        left, bottom, right, top = textpage.get_charbox(ci)
-                        nx0 = max(0.0, min(1.0, float(left) / pw))
-                        nx1 = max(0.0, min(1.0, float(right) / pw))
-                        # PDF coordinates have y=0 at bottom
-                        ny0 = max(0.0, min(1.0, 1.0 - float(top) / ph))
-                        ny1 = max(0.0, min(1.0, 1.0 - float(bottom) / ph))
-                        if cur_box is not None and abs(ny0 - cur_box[1]) > 0.015:
-                            _flush_word()
-                        cur_chars.append(ch)
-                        if cur_box is None:
-                            cur_box = [nx0, ny0, nx1, ny1]
-                        else:
-                            cur_box[0] = min(cur_box[0], nx0)
-                            cur_box[1] = min(cur_box[1], ny0)
-                            cur_box[2] = max(cur_box[2], nx1)
-                            cur_box[3] = max(cur_box[3], ny1)
-                    _flush_word()
-                    raw_rects_by_page[pno] = page_raw_rects
-                    ordered = _order_words_two_column(page_words)
-                    all_tokens.extend(_merge_hyphenated_tokens(ordered))
+                        for ci in range(nchars):
+                            ch = textpage.get_text_range(ci, 1)
+                            if not ch or ch.isspace():
+                                _flush_word()
+                                continue
+                            left, bottom, right, top = textpage.get_charbox(ci)
+                            nx0 = max(0.0, min(1.0, float(left) / pw))
+                            nx1 = max(0.0, min(1.0, float(right) / pw))
+                            # PDF coordinates have y=0 at bottom
+                            ny0 = max(0.0, min(1.0, 1.0 - float(top) / ph))
+                            ny1 = max(0.0, min(1.0, 1.0 - float(bottom) / ph))
+                            if cur_box is not None and abs(ny0 - cur_box[1]) > 0.015:
+                                _flush_word()
+                            cur_chars.append(ch)
+                            if cur_box is None:
+                                cur_box = [nx0, ny0, nx1, ny1]
+                            else:
+                                cur_box[0] = min(cur_box[0], nx0)
+                                cur_box[1] = min(cur_box[1], ny0)
+                                cur_box[2] = max(cur_box[2], nx1)
+                                cur_box[3] = max(cur_box[3], ny1)
+                        _flush_word()
+                        raw_rects_by_page[pno] = page_raw_rects
+                        filtered_words = _filter_page_margin_and_page_nums(page_words)
+                        segmented_words = _segment_pypdfium2_words(filtered_words)
+                        ordered = _order_words_two_column(segmented_words)
+                        all_tokens.extend(_merge_hyphenated_tokens(ordered))
+                    finally:
+                        textpage.close()
                 finally:
-                    textpage.close()
-            finally:
-                page.close()
-    finally:
-        pdf.close()
+                    page.close()
+        finally:
+            pdf.close()
     return all_tokens, raw_rects_by_page
 
 
@@ -720,23 +1052,24 @@ def _render_lowres_masked_rgb(
     target_w: int = 360,
 ) -> Optional[Image.Image]:
     """Render a fast RGB page image with text word boxes masked white so only figures/graphics remain."""
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
-        if page_num < 1 or page_num > len(pdf):
-            return None
-        page = pdf[page_num - 1]
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
         try:
-            pw, ph = page.get_size()
-            scale = float(target_w) / max(float(pw), 1.0)
-            bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+            if page_num < 1 or page_num > len(pdf):
+                return None
+            page = pdf[page_num - 1]
             try:
-                img = bitmap.to_pil().convert("RGB")
+                pw, ph = page.get_size()
+                scale = float(target_w) / max(float(pw), 1.0)
+                bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+                try:
+                    img = bitmap.to_pil().convert("RGB")
+                finally:
+                    bitmap.close()
             finally:
-                bitmap.close()
+                page.close()
         finally:
-            page.close()
-    finally:
-        pdf.close()
+            pdf.close()
 
     w, h = img.size
     draw = ImageDraw.Draw(img)

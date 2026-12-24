@@ -1,0 +1,534 @@
+{
+  "demo_version": 1,
+  "project_id": "demo-brewformer",
+  "project_name": "BrewFormer · Demo",
+  "can_write": true,
+  "default_base_id": "demo_v1",
+  "default_head_id": "demo_v2",
+  "next_comment_seq": 8,
+  "current_user": {
+    "id": "demo-author",
+    "name": "Demo Author",
+    "email": "demo@brewformer.example"
+  },
+  "snapshots": [
+    {
+      "id": "demo_v2",
+      "project_id": "demo-brewformer",
+      "content_hash": "ch1:64a736983f3dcfbd",
+      "page_hashes": {
+        "1": "ph1:b344bb408e9ad149",
+        "2": "ph1:c0e9bda5f29946fa",
+        "3": "ph1:0d3c478eaca52825"
+      },
+      "page_count": 3,
+      "file_size": 219970,
+      "filename": "v2.pdf",
+      "pdf_url": "demo/v2.pdf",
+      "label": "v2 · Revised Draft",
+      "source": "auto",
+      "history_version": 18,
+      "effective_history_version": 18,
+      "overleaf_labels": [
+        {
+          "id": "lbl_v18",
+          "comment": "v2 · Revised Draft",
+          "version": 18,
+          "created_at": "2026-12-24T14:30:00Z",
+          "user_id": "demo-author",
+          "user_display_name": "Demo Author"
+        }
+      ],
+      "created_by": {
+        "id": "demo-author",
+        "name": "Demo Author"
+      },
+      "created_at": "2026-12-24T14:30:00Z",
+      "updated_at": "2026-12-24T14:30:00Z",
+      "comment_counts": {
+        "total": 2,
+        "open": 2,
+        "resolved": 0
+      }
+    },
+    {
+      "id": "demo_v1",
+      "project_id": "demo-brewformer",
+      "content_hash": "ch1:2fd27917fd1c8305",
+      "page_hashes": {
+        "1": "ph1:5d6857ecc9921930",
+        "2": "ph1:5526b305a5e1094f",
+        "3": "ph1:357847ad7b306604"
+      },
+      "page_count": 3,
+      "file_size": 219720,
+      "filename": "v1.pdf",
+      "pdf_url": "demo/v1.pdf",
+      "label": "v1 · Initial Draft",
+      "source": "auto",
+      "history_version": 12,
+      "effective_history_version": 12,
+      "overleaf_labels": [
+        {
+          "id": "lbl_v12",
+          "comment": "v1 · Initial Draft",
+          "version": 12,
+          "created_at": "2026-12-22T09:15:00Z",
+          "user_id": "demo-author",
+          "user_display_name": "Demo Author"
+        }
+      ],
+      "created_by": {
+        "id": "demo-author",
+        "name": "Demo Author"
+      },
+      "created_at": "2026-12-22T09:15:00Z",
+      "updated_at": "2026-12-22T09:15:00Z",
+      "comment_counts": {
+        "total": 5,
+        "open": 2,
+        "resolved": 3
+      }
+    }
+  ],
+  "history": {
+    "available": true,
+    "latest_version": 18,
+    "labels": [
+      {
+        "id": "lbl_v18",
+        "comment": "v2 · Revised Draft (Palette + Table 1 + Abstract)",
+        "version": 18,
+        "created_at": "2026-12-24T14:30:00Z",
+        "user_id": "demo-author",
+        "user_display_name": "Demo Author"
+      },
+      {
+        "id": "lbl_v12",
+        "comment": "v1 · Initial Draft Submission",
+        "version": 12,
+        "created_at": "2026-12-22T09:15:00Z",
+        "user_id": "demo-author",
+        "user_display_name": "Demo Author"
+      }
+    ],
+    "updates": [
+      {
+        "from_v": 12,
+        "to_v": 18,
+        "start_ts": 1798089600000,
+        "end_ts": 1798122600000,
+        "pathnames": [
+          "main.tex"
+        ],
+        "users": [
+          "Demo Author",
+          "Co-author"
+        ]
+      }
+    ]
+  },
+  "diff_files": {
+    "demo_v1__demo_v2": "demo/diff_v1_v2.json",
+    "demo_v2__demo_v1": "demo/diff_v2_v1.json"
+  },
+  "tex_diff_file": "demo/tex_diff.json",
+  "comments": [
+    {
+      "id": "demo_c01",
+      "short_id": "c01",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_text",
+      "page": 1,
+      "build_fingerprint": "ph1:5d6857ecc9921930",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.1055,
+        "y": 0.4004,
+        "w": 0.3803,
+        "h": 0.0282
+      },
+      "highlight_rects": [
+        {
+          "x": 0.2299,
+          "y": 0.4004,
+          "w": 0.2559,
+          "h": 0.014
+        },
+        {
+          "x": 0.1055,
+          "y": 0.4146,
+          "w": 0.3232,
+          "h": 0.014
+        }
+      ],
+      "quote": "via a multi-head transformer encoder with forty-two specialized hydraulic channels,",
+      "context_before": "optical crema reflectance, and acoustic grinder telemetry",
+      "context_after": "predicting continuous nine-bar trajectories through an unrolled",
+      "nearby_text": null,
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": null,
+      "crop_url": null,
+      "context_asset": null,
+      "context_url": null,
+      "ref_images": [],
+      "comment": "Abstract 有点太长了，把 42 个通道和 CUDA 积分器细节都塞进来像技术说明书 😅 建议精简 5-6 行，把实现细节挪到 Sec. 2/3。",
+      "status": "resolved",
+      "resolution_note": "Tightened Abstract by 6 lines",
+      "visibility": "public",
+      "author": {
+        "id": "demo-reviewer",
+        "name": "Reviewer",
+        "email": "reviewer@brewformer.example"
+      },
+      "created_at": "2026-12-22T10:12:00Z",
+      "updated_at": "2026-12-24T14:20:00Z",
+      "resolved_at": "2026-12-24T14:20:00Z",
+      "resolved_by": "Demo Author",
+      "replies": [
+        {
+          "id": "demo_r01",
+          "comment_id": "demo_c01",
+          "body": "Done — tightened Abstract and moved details to Sec. 2!",
+          "author": {
+            "id": "demo-author",
+            "name": "Demo Author",
+            "email": "demo@brewformer.example"
+          },
+          "created_at": "2026-12-24T14:19:00Z"
+        }
+      ]
+    },
+    {
+      "id": "demo_c02",
+      "short_id": "c02",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_region",
+      "page": 1,
+      "build_fingerprint": "ph1:5d6857ecc9921930",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.5317,
+        "y": 0.194,
+        "w": 0.3455,
+        "h": 0.1448
+      },
+      "highlight_rects": null,
+      "quote": null,
+      "context_before": null,
+      "context_after": null,
+      "nearby_text": "Figure 1: Blind Q-Grader Taste Fidelity Score versus roast drift intensity",
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": "c02_crop.png",
+      "crop_url": "demo/assets/c02_crop.png",
+      "context_asset": "c02_context.jpg",
+      "context_url": "demo/assets/c02_context.jpg",
+      "ref_images": [
+        {
+          "filename": "c02_ref_palette.png",
+          "url": "demo/assets/c02_ref_palette.png",
+          "width": 760,
+          "height": 440
+        }
+      ],
+      "comment": "Fig. 1 这个高饱和红/橙/荧光绿有点刺眼，而且图例直接压在 BrewFormer 曲线上了！附上参考色板，建议换成低饱和学术钴蓝 + 暖陶橙，把图例挪到图框外上方。",
+      "status": "resolved",
+      "resolution_note": "Updated palette and legend placement",
+      "visibility": "public",
+      "author": {
+        "id": "demo-coauthor",
+        "name": "Co-author",
+        "email": "coauthor@brewformer.example"
+      },
+      "created_at": "2026-12-22T11:05:00Z",
+      "updated_at": "2026-12-24T14:22:00Z",
+      "resolved_at": "2026-12-24T14:22:00Z",
+      "resolved_by": "Demo Author",
+      "replies": [
+        {
+          "id": "demo_r02",
+          "comment_id": "demo_c02",
+          "body": "Switched to low-saturation palette & moved legend outside.",
+          "author": {
+            "id": "demo-author",
+            "name": "Demo Author",
+            "email": "demo@brewformer.example"
+          },
+          "created_at": "2026-12-24T14:21:00Z"
+        }
+      ]
+    },
+    {
+      "id": "demo_c03",
+      "short_id": "c03",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_text",
+      "page": 2,
+      "build_fingerprint": "ph1:5526b305a5e1094f",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.1055,
+        "y": 0.5812,
+        "w": 0.3802,
+        "h": 0.0281
+      },
+      "highlight_rects": [
+        {
+          "x": 0.3546,
+          "y": 0.5812,
+          "w": 0.1311,
+          "h": 0.014
+        },
+        {
+          "x": 0.1055,
+          "y": 0.5955,
+          "w": 0.2559,
+          "h": 0.0138
+        }
+      ],
+      "quote": "and λ_crema weights the crema regularization term R_foam.",
+      "context_before": "sensory target, γ penalizes puck fissures,",
+      "context_after": "2.2 Online Roast-Drift Encoding and Adaptation",
+      "nearby_text": null,
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": null,
+      "crop_url": null,
+      "context_asset": null,
+      "context_url": null,
+      "ref_images": [],
+      "comment": "Could you add one sentence explaining the physical intuition of λ_crema? What happens visually or to cup body if λ_crema is set too small during dark-roast degassing?",
+      "status": "open",
+      "resolution_note": null,
+      "visibility": "public",
+      "author": {
+        "id": "demo-reviewer",
+        "name": "Reviewer",
+        "email": "reviewer@brewformer.example"
+      },
+      "created_at": "2026-12-22T14:40:00Z",
+      "updated_at": "2026-12-22T14:40:00Z",
+      "resolved_at": null,
+      "resolved_by": null,
+      "replies": []
+    },
+    {
+      "id": "demo_c04",
+      "short_id": "c04",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_region",
+      "page": 2,
+      "build_fingerprint": "ph1:5526b305a5e1094f",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.1303,
+        "y": 0.0977,
+        "w": 0.7394,
+        "h": 0.0721
+      },
+      "highlight_rects": null,
+      "quote": null,
+      "context_before": null,
+      "context_after": null,
+      "nearby_text": "Table 1: Main extraction results on RoastBench",
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": "c04_crop.png",
+      "crop_url": "demo/assets/c04_crop.png",
+      "context_asset": "c04_context.jpg",
+      "context_url": "demo/assets/c04_context.jpg",
+      "ref_images": [],
+      "comment": "Table 1 排版有两个小问题：① Ethiopian Light 列里 87.1 和 92.8 同时加粗了，且整张表缺少次优下划线；② 建议补一行 w/o Temp. Comp. 温度补偿消融基线，论证更扎实。",
+      "status": "resolved",
+      "resolution_note": "Added temperature ablation row & fixed bold/underline",
+      "visibility": "public",
+      "author": {
+        "id": "demo-coauthor",
+        "name": "Co-author",
+        "email": "coauthor@brewformer.example"
+      },
+      "created_at": "2026-12-22T16:18:00Z",
+      "updated_at": "2026-12-24T14:25:00Z",
+      "resolved_at": "2026-12-24T14:25:00Z",
+      "resolved_by": "Demo Author",
+      "replies": [
+        {
+          "id": "demo_r04",
+          "comment_id": "demo_c04",
+          "body": "Fixed all bold/underline formatting and added w/o Temp. Comp. in v2!",
+          "author": {
+            "id": "demo-author",
+            "name": "Demo Author",
+            "email": "demo@brewformer.example"
+          },
+          "created_at": "2026-12-24T14:24:00Z"
+        }
+      ]
+    },
+    {
+      "id": "demo_c05",
+      "short_id": "c05",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_text",
+      "page": 3,
+      "build_fingerprint": "ph1:357847ad7b306604",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.1061,
+        "y": 0.7518,
+        "w": 0.3795,
+        "h": 0.0282
+      },
+      "highlight_rects": [
+        {
+          "x": 0.1636,
+          "y": 0.7518,
+          "w": 0.322,
+          "h": 0.014
+        },
+        {
+          "x": 0.1061,
+          "y": 0.766,
+          "w": 0.336,
+          "h": 0.014
+        }
+      ],
+      "quote": "seamlessly generalizes zero-shot to overnight Cold-Brew immersion without any recalibration,",
+      "context_before": "Furthermore, our results demonstrate that BrewFormer",
+      "context_after": "unifying hot and cold coffee physics under a single universal controller.",
+      "nearby_text": null,
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": null,
+      "crop_url": null,
+      "context_asset": null,
+      "context_url": null,
+      "ref_images": [],
+      "comment": "这里说 Cold-Brew \"seamlessly generalizes zero-shot without any recalibration\" 稍微有点 over-claim，审稿人肯定会怼冷萃动力学和 9-bar 热萃不一样，建议改克制一点。",
+      "status": "open",
+      "resolution_note": null,
+      "visibility": "public",
+      "author": {
+        "id": "demo-author",
+        "name": "Demo Author",
+        "email": "demo@brewformer.example"
+      },
+      "created_at": "2026-12-23T09:50:00Z",
+      "updated_at": "2026-12-23T09:50:00Z",
+      "resolved_at": null,
+      "resolved_by": null,
+      "replies": []
+    },
+    {
+      "id": "demo_c06",
+      "short_id": "c06",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_text",
+      "page": 1,
+      "build_fingerprint": "ph1:b344bb408e9ad149",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.1061,
+        "y": 0.3436,
+        "w": 0.3794,
+        "h": 0.0282
+      },
+      "highlight_rects": [
+        {
+          "x": 0.2701,
+          "y": 0.3436,
+          "w": 0.2154,
+          "h": 0.014
+        },
+        {
+          "x": 0.1061,
+          "y": 0.3578,
+          "w": 0.2931,
+          "h": 0.014
+        }
+      ],
+      "quote": "pressure trajectories through a physics-grounded Darcy-Crema simulator.",
+      "context_before": "first four seconds of pre-infusion telemetry and plans adaptive",
+      "context_after": "Across 480 blind-tasted shots spanning four roast regimes",
+      "nearby_text": null,
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": null,
+      "crop_url": null,
+      "context_asset": null,
+      "context_url": null,
+      "ref_images": [],
+      "comment": "新版摘要流畅多了！顺便可以观察这条跨行划词高亮：精准逐行贴合（零多余大外框），角标贴在首段上方。建议这里 \"physics-grounded\" 也可以直接写 \"differentiable\" 呼应标题。",
+      "status": "open",
+      "resolution_note": null,
+      "visibility": "public",
+      "author": {
+        "id": "demo-coauthor",
+        "name": "Co-author",
+        "email": "coauthor@brewformer.example"
+      },
+      "created_at": "2026-12-24T15:02:00Z",
+      "updated_at": "2026-12-24T15:02:00Z",
+      "resolved_at": null,
+      "resolved_by": null,
+      "replies": []
+    },
+    {
+      "id": "demo_c07",
+      "short_id": "c07",
+      "project_id": "demo-brewformer",
+      "target_type": "pdf_region",
+      "page": 3,
+      "build_fingerprint": "ph1:0d3c478eaca52825",
+      "file_path": null,
+      "start_line": null,
+      "end_line": null,
+      "bbox": {
+        "x": 0.1176,
+        "y": 0.07,
+        "w": 0.3352,
+        "h": 0.1169
+      },
+      "highlight_rects": null,
+      "quote": null,
+      "context_before": null,
+      "context_after": null,
+      "nearby_text": "Figure 2: Ablation comparison of mean OOD Taste Score across controllers",
+      "synctex_file": null,
+      "synctex_line": null,
+      "crop_asset": "c07_crop.png",
+      "crop_url": "demo/assets/c07_crop.png",
+      "context_asset": "c07_context.jpg",
+      "context_url": "demo/assets/c07_context.jpg",
+      "ref_images": [],
+      "comment": "v2 这套学术低饱和配色舒服太多了，和 Fig. 1 很统一！一个小细节：柱顶的数值标注（85.5 / 89.3）可以再往上微调 1–2pt，留一点呼吸感。",
+      "status": "open",
+      "resolution_note": null,
+      "visibility": "public",
+      "author": {
+        "id": "demo-author",
+        "name": "Demo Author",
+        "email": "demo@brewformer.example"
+      },
+      "created_at": "2026-12-24T15:18:00Z",
+      "updated_at": "2026-12-24T15:18:00Z",
+      "resolved_at": null,
+      "resolved_by": null,
+      "replies": []
+    }
+  ]
+}

@@ -1201,13 +1201,48 @@ def update_pdf_snapshot_history_version(
     return cur.rowcount > 0
 
 
+def _sort_snapshots_chronological(
+    snapshots: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return sorted(
+        snapshots,
+        key=lambda s: (s.get("created_at") or "", s.get("id") or ""),
+    )
+
+
+def _find_legacy_owner_snapshot(
+    comment: dict[str, Any],
+    snapshots_asc: list[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Attribute a legacy (non-ph1/ch1) PDF comment to the snapshot active when it was created.
+
+    Snapshots are saved when a PDF is compiled/loaded (BEFORE comments are created on that build),
+    so a comment created at timestamp T belongs to the latest snapshot with created_at <= T
+    (falling back to the earliest snapshot if T predates all recorded snapshots).
+    """
+    if not snapshots_asc:
+        return None
+    c_ts = (comment.get("created_at") or "").strip()
+    if not c_ts:
+        return snapshots_asc[0]
+    owner: Optional[dict[str, Any]] = None
+    for snap in snapshots_asc:
+        s_ts = (snap.get("created_at") or "").strip()
+        if s_ts and s_ts <= c_ts:
+            owner = snap
+        else:
+            break
+    return owner if owner is not None else snapshots_asc[0]
+
+
 def comment_matches_snapshot(
     comment: dict[str, Any],
     snapshot: dict[str, Any],
     *,
     allow_legacy_timestamp: bool = True,
+    all_snapshots: Optional[list[dict[str, Any]]] = None,
 ) -> bool:
-    """Return True if a PDF comment belongs to the given snapshot."""
+    """Return True if a PDF comment accurately belongs to (and has valid layout on) the snapshot."""
     if comment.get("target_type") not in ("pdf_region", "pdf_text"):
         return False
     fp = (comment.get("build_fingerprint") or "").strip()
@@ -1216,18 +1251,39 @@ def comment_matches_snapshot(
     page = comment.get("page")
 
     if fp.startswith("ph1:"):
-        if page is not None and page_hashes.get(str(page)) == fp:
-            return True
+        if page is not None:
+            return page_hashes.get(str(page)) == fp
         return fp in page_hashes.values()
     if fp.startswith("ch1:"):
         return bool(snap_content_hash and fp == snap_content_hash)
 
-    # Legacy pre-ph1 raw buildId (or missing fingerprint): fall back to timestamp attribution
-    if allow_legacy_timestamp:
-        c_ts = comment.get("created_at") or ""
-        s_ts = snapshot.get("created_at") or ""
-        if c_ts and s_ts and c_ts <= s_ts:
+    # Legacy pre-ph1 raw buildId (or missing fingerprint):
+    # Attribute to the snapshot active when the comment was created; only match another
+    # snapshot when that exact page's content hash is unchanged (zero layout shift).
+    if not allow_legacy_timestamp:
+        return False
+
+    if all_snapshots is not None:
+        snaps_asc = _sort_snapshots_chronological(all_snapshots)
+        owner = _find_legacy_owner_snapshot(comment, snaps_asc)
+        if not owner:
+            return False
+        if owner.get("id") == snapshot.get("id") or (
+            snap_content_hash and owner.get("content_hash") == snap_content_hash
+        ):
             return True
+        if page is not None:
+            owner_ph = (owner.get("page_hashes") or {}).get(str(page))
+            snap_ph = page_hashes.get(str(page))
+            if owner_ph and snap_ph and owner_ph == snap_ph:
+                return True
+        return False
+
+    # Fallback if caller did not supply the full snapshot timeline
+    c_ts = (comment.get("created_at") or "").strip()
+    s_ts = (snapshot.get("created_at") or "").strip()
+    if c_ts and s_ts and c_ts >= s_ts:
+        return True
     return False
 
 
@@ -1251,13 +1307,16 @@ def get_snapshot_comment_counts(
     pdf_comments = [
         c for c in all_comments if c.get("target_type") in ("pdf_region", "pdf_text")
     ]
+    snaps_asc = _sort_snapshots_chronological(snapshots)
     out: dict[str, dict[str, int]] = {}
     for snap in snapshots:
         total = 0
         open_n = 0
         resolved_n = 0
         for c in pdf_comments:
-            if comment_matches_snapshot(c, snap, allow_legacy_timestamp=True):
+            if comment_matches_snapshot(
+                c, snap, allow_legacy_timestamp=True, all_snapshots=snaps_asc
+            ):
                 total += 1
                 if c.get("status") == "resolved":
                     resolved_n += 1
@@ -1275,7 +1334,12 @@ def partition_comments_for_diff(
     viewer_user_id: Optional[str] = None,
     mine_only: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Partition visible PDF comments into left (base), right (head), and resolved_between."""
+    """Partition visible PDF comments into left (base), right (head), and resolved_between.
+
+    A comment appears on a side ONLY when its page content hash matches that snapshot
+    (ph1:/ch1:) or, for legacy pre-ph1 comments, when that snapshot is its chronological
+    owner (or shares the exact same page content hash with zero layout shift).
+    """
     all_comments = list_comments(
         project_id,
         status="all",
@@ -1286,6 +1350,15 @@ def partition_comments_for_diff(
     pdf_comments = [
         c for c in all_comments if c.get("target_type") in ("pdf_region", "pdf_text")
     ]
+
+    all_snapshots = list_pdf_snapshots(project_id)
+    known_ids = {s.get("id") for s in all_snapshots}
+    for snap in (base_snapshot, head_snapshot):
+        if snap and snap.get("id") not in known_ids:
+            all_snapshots.append(snap)
+            known_ids.add(snap.get("id"))
+    snaps_asc = _sort_snapshots_chronological(all_snapshots)
+
     base_ts = base_snapshot.get("created_at") or ""
     head_ts = head_snapshot.get("created_at") or ""
 
@@ -1294,22 +1367,22 @@ def partition_comments_for_diff(
     resolved_between: list[dict[str, Any]] = []
 
     for c in pdf_comments:
-        in_base = comment_matches_snapshot(c, base_snapshot, allow_legacy_timestamp=True)
-        in_head_exact = comment_matches_snapshot(c, head_snapshot, allow_legacy_timestamp=False)
-        c_created = c.get("created_at") or ""
+        in_base = comment_matches_snapshot(
+            c, base_snapshot, allow_legacy_timestamp=True, all_snapshots=snaps_asc
+        )
+        in_head = comment_matches_snapshot(
+            c, head_snapshot, allow_legacy_timestamp=True, all_snapshots=snaps_asc
+        )
         c_status = c.get("status") or "open"
         c_resolved_at = c.get("resolved_at") or c.get("updated_at") or ""
 
         if in_base:
             base_comments.append(c)
 
-        # Head includes comments matching head's hashes plus open comments created after base
-        # (and open legacy comments still active on head).
-        is_legacy = not ((c.get("build_fingerprint") or "").startswith(("ph1:", "ch1:")))
-        if in_head_exact or (c_status == "open" and ((base_ts and c_created > base_ts) or is_legacy)):
+        if in_head:
             head_comments.append(c)
 
-        # Track comments that existed on base (or created before head) and got resolved after base
+        # Track comments that existed on base (or got resolved in the base..head interval)
         if c_status == "resolved":
             if in_base and (not base_ts or not c_resolved_at or c_resolved_at >= base_ts):
                 resolved_between.append(c)

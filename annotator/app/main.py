@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
+mimetypes.add_type("application/javascript", ".mjs", strict=True)
+
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
@@ -81,6 +84,7 @@ from .pdf_diff import (
 from .pdf_hd import (
     await_hd_for_asset,
     await_hd_for_project,
+    extract_snapshot_id_from_pdf_url,
     get_cached_page_hash,
     get_cached_pdf_path,
     get_pdf_content_hashes,
@@ -122,12 +126,19 @@ async def add_security_and_cache_headers(request: Request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
+        if request.url.path.lower().endswith(".mjs") and response.status_code == 200:
+            response.headers["Content-Type"] = "application/javascript; charset=utf-8"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     return response
 
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/demo")
+async def demo_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/_annotator/static/diff.html?demo=1", status_code=302)
 
 
 @app.get("/api/health")
@@ -332,6 +343,23 @@ async def create_project_comment(
                 detail="tex_selection requires file_path and start_line",
             )
 
+    effective_snapshot_id = (
+        (payload.snapshot_id or "").strip()
+        or extract_snapshot_id_from_pdf_url(pid, payload.pdf_url)
+    )
+    target_snapshot: Optional[dict[str, Any]] = None
+    target_snapshot_pdf_path = None
+    if effective_snapshot_id:
+        target_snapshot = get_pdf_snapshot(pid, effective_snapshot_id)
+        if not target_snapshot:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        try:
+            candidate_snap_pdf = snapshot_pdf_path(pid, target_snapshot["filename"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if candidate_snap_pdf.is_file():
+            target_snapshot_pdf_path = candidate_snap_pdf
+
     upsert_project(pid, payload.project_name)
     short_id = allocate_short_id(pid)
 
@@ -359,19 +387,20 @@ async def create_project_comment(
 
     effective_build_fp = payload.build_fingerprint
     need_page_hash_backfill = False
-    if (
-        payload.target_type in ("pdf_region", "pdf_text")
-        and payload.page is not None
-        and payload.pdf_url
-        and (not effective_build_fp or not effective_build_fp.startswith("ph1:"))
-    ):
-        cached_phash = get_cached_page_hash(
-            pid, payload.build_fingerprint, payload.pdf_url, payload.page
-        )
-        if cached_phash:
-            effective_build_fp = cached_phash
-        elif principal.cookie_header:
-            need_page_hash_backfill = True
+    if payload.target_type in ("pdf_region", "pdf_text") and payload.page is not None:
+        if target_snapshot is not None:
+            if not effective_build_fp or not effective_build_fp.startswith("ph1:"):
+                snap_phash = (target_snapshot.get("page_hashes") or {}).get(str(payload.page))
+                if snap_phash:
+                    effective_build_fp = snap_phash
+        elif payload.pdf_url and (not effective_build_fp or not effective_build_fp.startswith("ph1:")):
+            cached_phash = get_cached_page_hash(
+                pid, payload.build_fingerprint, payload.pdf_url, payload.page
+            )
+            if cached_phash:
+                effective_build_fp = cached_phash
+            elif principal.cookie_header:
+                need_page_hash_backfill = True
 
     record = {
         "short_id": short_id,
@@ -427,22 +456,38 @@ async def create_project_comment(
         payload.target_type == "pdf_region"
         and payload.page is not None
         and payload.bbox is not None
-        and payload.pdf_url
-        and principal.cookie_header
         and crop_asset
     ):
-        hd_scheduled = schedule_hd_crop_upgrade(
-            project_id=pid,
-            short_id=short_id,
-            page_num=payload.page,
-            bbox=payload.bbox.model_dump(),
-            build_fingerprint=payload.build_fingerprint,
-            pdf_url=payload.pdf_url,
-            cookie_header=principal.cookie_header,
-            crop_filename=crop_asset,
-            context_filename=context_asset,
-            existing_context_width=context_width,
-        )
+        if target_snapshot is not None:
+            # Always render HD crop directly from the targeted local snapshot PDF,
+            # NEVER from Overleaf's live compiled output.pdf!
+            if target_snapshot_pdf_path is not None:
+                hd_scheduled = schedule_hd_crop_upgrade(
+                    project_id=pid,
+                    short_id=short_id,
+                    page_num=payload.page,
+                    bbox=payload.bbox.model_dump(),
+                    build_fingerprint=effective_build_fp,
+                    pdf_url=None,
+                    cookie_header=None,
+                    crop_filename=crop_asset,
+                    context_filename=context_asset,
+                    existing_context_width=context_width,
+                    local_pdf_path=target_snapshot_pdf_path,
+                )
+        elif payload.pdf_url and principal.cookie_header:
+            hd_scheduled = schedule_hd_crop_upgrade(
+                project_id=pid,
+                short_id=short_id,
+                page_num=payload.page,
+                bbox=payload.bbox.model_dump(),
+                build_fingerprint=payload.build_fingerprint,
+                pdf_url=payload.pdf_url,
+                cookie_header=principal.cookie_header,
+                crop_filename=crop_asset,
+                context_filename=context_asset,
+                existing_context_width=context_width,
+            )
 
     created["hd_upgrade_scheduled"] = hd_scheduled
     return {"comment": created}

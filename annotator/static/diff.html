@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Overleaf Annotator · PDF Version Diff</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Cpath d='M7 8h7v16H7zm11 0h7v16h-7z' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="vendor/pdfjs/text_layer.css" />
   <link rel="stylesheet" href="diff.css" />
   <script src="diff.js" defer></script>
 </head>
@@ -13,6 +15,7 @@
       <div class="old-topbar-row old-topbar-primary">
         <div class="old-brand">
           <a id="backToProjectLink" class="old-back-link" href="#" data-testid="old-back-link">← Overleaf</a>
+          <span id="demoBadge" class="old-demo-badge old-hidden" data-testid="old-demo-badge">✨ Interactive Demo</span>
           <span class="old-brand-sep">/</span>
           <h1 id="projectTitle" class="old-project-title" data-testid="old-project-title">PDF Diff</h1>
         </div>
@@ -31,11 +34,21 @@
         </div>
 
         <div class="old-right-actions">
-          <select id="zoomSelect" class="old-select old-select-compact" data-testid="old-zoom-select" title="Zoom">
+          <button type="button" id="demoResetBtn" class="old-btn old-btn-compact old-demo-reset-btn old-hidden" data-testid="old-demo-reset-btn">↺ Reset</button>
+          <button type="button" id="boxModeBtn" class="old-btn old-btn-compact" data-testid="old-box-mode-btn" title="Forced box mode (shortcut B, or hold Alt + drag over text; in normal mode drag directly on figures/blank areas to draw a box)">Box</button>
+          <select id="zoomSelect" class="old-select old-select-compact" data-testid="old-zoom-select" title="Zoom PDF view (Ctrl/Cmd + Wheel, Ctrl/Cmd + / - / 0)">
+            <option value="0.5">50%</option>
+            <option value="0.65">65%</option>
             <option value="0.75">75%</option>
+            <option value="0.85">85%</option>
             <option value="1" selected>100%</option>
+            <option value="1.15">115%</option>
             <option value="1.25">125%</option>
+            <option value="1.4">140%</option>
             <option value="1.5">150%</option>
+            <option value="1.75">175%</option>
+            <option value="2">200%</option>
+            <option value="2.5">250%</option>
           </select>
           <button type="button" id="langBtn" class="old-btn old-btn-compact" data-testid="old-lang-btn">中文</button>
           <button type="button" id="drawerToggleBtn" class="old-btn old-btn-compact old-btn-active" data-testid="old-drawer-toggle">Panel</button>
@@ -76,10 +89,21 @@
           <button type="button" id="texDiffBtn" class="old-btn old-btn-compact" data-testid="old-tex-diff-btn">TeX Diff</button>
         </div>
       </div>
+
+      <div id="demoBanner" class="old-demo-banner old-hidden" data-testid="old-demo-banner">
+        <span class="old-demo-banner-dot" aria-hidden="true"></span>
+        <span id="demoBannerText">Demo Sandbox · Local interactive preview — edits stay in your browser</span>
+      </div>
+
+      <div id="boxModeBanner" class="old-box-banner old-hidden" data-testid="old-box-banner">
+        <span id="boxModeBannerText">Box annotation mode · Drag on any PDF page to draw a box · Press Esc to exit</span>
+        <button type="button" id="boxModeExitBtn" class="old-btn old-btn-compact" data-testid="old-box-exit-btn">Exit</button>
+      </div>
     </header>
 
     <main class="old-workspace">
       <section class="old-panes-wrap" id="panesWrap">
+        <div id="zoomHud" class="old-zoom-hud" data-testid="old-zoom-hud" aria-live="polite">100%</div>
         <div class="old-pane old-pane-base" data-testid="old-pane-base">
           <div class="old-pane-header old-pane-header-base">
             <span class="old-pane-badge old-pill-base" id="basePaneBadge">BASE</span>
@@ -123,6 +147,58 @@
         </div>
       </aside>
     </main>
+
+    <!-- Floating Text Selection Action Bar -->
+    <div id="selectionBar" class="old-selection-bar old-hidden" data-testid="old-selection-bar">
+      <button type="button" id="selCommentBtn" class="old-sel-btn old-sel-btn-primary" data-testid="old-sel-comment-btn">Comment</button>
+      <button type="button" id="selCopyBtn" class="old-sel-btn" data-testid="old-sel-copy-btn">Copy</button>
+    </div>
+
+    <!-- Floating Comment Composer Popover (pdf_text & pdf_region) -->
+    <div id="composerPopover" class="old-composer old-hidden" data-testid="old-composer">
+      <div id="composerHeader" class="old-composer-header" data-testid="old-composer-header" title="Drag to move composer">
+        <span id="composerVersionBadge" class="old-ver-badge" data-testid="old-composer-version-badge">HEAD · P.1</span>
+        <div class="old-composer-header-actions">
+          <button type="button" id="composerPinBtn" class="old-icon-btn old-composer-icon-btn" data-testid="old-composer-pin" aria-pressed="false" title="Pin popover position (keep future comments anchored here)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 17v5"></path>
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+            </svg>
+          </button>
+          <button type="button" id="composerCloseBtn" class="old-icon-btn old-composer-icon-btn old-composer-close" data-testid="old-composer-close" title="Close (Esc)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6L6 18"></path>
+              <path d="M6 6l12 12"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="old-composer-body">
+        <div id="composerIdleBanner" class="old-composer-idle old-hidden" data-testid="old-composer-idle"></div>
+        <div id="composerQuotePreview" class="old-composer-quote old-hidden" data-testid="old-composer-quote"></div>
+        <div id="composerCropPreview" class="old-composer-crop old-hidden" data-testid="old-composer-crop"></div>
+        <textarea id="composerTextarea" class="old-textarea old-composer-textarea" rows="3" data-testid="old-composer-textarea" placeholder="Write a review comment… (Ctrl+V to paste reference screenshot)"></textarea>
+        <div id="composerRefStrip" class="old-ref-strip old-hidden" data-testid="old-composer-ref-strip"></div>
+        <input type="file" id="composerRefInput" class="old-hidden" accept="image/*" multiple data-testid="old-composer-ref-input" />
+      </div>
+      <div class="old-composer-footer">
+        <div class="old-composer-footer-left">
+          <button type="button" id="composerAddRefBtn" class="old-icon-btn old-composer-icon-btn" data-testid="old-composer-add-ref" title="Attach reference screenshot (or Ctrl+V)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"></path>
+              <path d="M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z"></path>
+              <path d="M21 15l-5-5L5 21"></path>
+            </svg>
+          </button>
+          <button type="button" id="composerVisBtn" class="old-vis-btn" data-testid="old-composer-vis-btn">Public</button>
+          <span id="composerHint" class="old-composer-hint">Enter to submit · Ctrl+V image</span>
+        </div>
+        <div class="old-composer-actions">
+          <button type="button" id="composerCancelBtn" class="old-btn old-btn-compact" data-testid="old-composer-cancel">Cancel</button>
+          <button type="button" id="composerSubmitBtn" class="old-btn old-btn-compact old-btn-primary" data-testid="old-composer-submit">Add Comment</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Label Modal -->
     <div id="labelModalBackdrop" class="old-modal-backdrop old-hidden" data-testid="old-label-modal">

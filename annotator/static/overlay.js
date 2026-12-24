@@ -82,7 +82,10 @@
       groupSource: 'Source · {file}',
       updatedToast: 'Updated {id}',
       updateFailed: 'Update failed: {msg}',
-      staleBuild: 'Older build',
+      staleBuild: 'Outdated',
+      relocatedBuild: 'Relocated',
+      viewInDiffBtn: 'View in Diff',
+      outdatedHiddenToast: '{id} belongs to an older PDF version (page changed — hidden on new canvas)',
       editTitle: 'Edit',
       replyTitle: 'Reply',
       resolveTitle: 'Mark resolved',
@@ -229,7 +232,10 @@
       groupSource: '源码 · {file}',
       updatedToast: '已更新 {id}',
       updateFailed: '更新失败：{msg}',
-      staleBuild: '较早编译版本',
+      staleBuild: '旧版本',
+      relocatedBuild: '旧版重定位',
+      viewInDiffBtn: '在 Diff 查看旧版',
+      outdatedHiddenToast: '{id} 属于旧版本（该页已改动，不在新版画布画错位框）',
       editTitle: '编辑',
       replyTitle: '追评回复',
       resolveTitle: '标为已解决',
@@ -462,7 +468,9 @@
     currentPageHashes: {},
     currentPageHashesLoaded: false,
     currentPageHashesBuildId: null,
+    pdfHashesPending: false,
     pdfPrefetchPromise: null,
+    relocatedMap: new Map(), // commentId -> { page, bbox, pageHash }
     compileMeta: {
       buildId: null,
       editorId: null,
@@ -514,6 +522,7 @@
 
     // Warm PDF cache (260 DPI HD crops) AND compute deterministic per-page content hashes
     const reqBuildId = buildId || null;
+    state.pdfHashesPending = true;
     const p = fetch(`${API_BASE}/projects/${projectId}/prefetch-pdf`, {
       method: 'POST',
       credentials: 'same-origin',
@@ -522,12 +531,14 @@
     })
       .then((res) => (res && res.ok ? res.json() : null))
       .then((data) => {
-        if (!data || !data.cached || !data.page_hashes || !Object.keys(data.page_hashes).length) {
-          state.prefetchedBuilds.delete(key);
-          return null;
-        }
         // Ignore out-of-order response if a newer compile buildId has already arrived
         if (reqBuildId && state.compileMeta.buildId && state.compileMeta.buildId !== reqBuildId) {
+          return null;
+        }
+        state.pdfHashesPending = false;
+        if (!data || !data.cached || !data.page_hashes || !Object.keys(data.page_hashes).length) {
+          state.prefetchedBuilds.delete(key);
+          renderAllPdfPageLayers();
           return null;
         }
         const prevDocHash = state.currentContentHash;
@@ -541,13 +552,18 @@
         }
         const nextHashesJson = JSON.stringify(state.currentPageHashes);
         if (prevDocHash !== state.currentContentHash || prevHashesJson !== nextHashesJson) {
-          renderAllPdfPageLayers();
-          if (state.drawerOpen && !state.tokenPanelOpen) renderDrawerBody();
+          state.relocatedMap.clear();
         }
+        renderAllPdfPageLayers();
+        if (state.drawerOpen && !state.tokenPanelOpen) renderDrawerBody();
         return data;
       })
       .catch(() => {
         state.prefetchedBuilds.delete(key);
+        if (!reqBuildId || !state.compileMeta.buildId || state.compileMeta.buildId === reqBuildId) {
+          state.pdfHashesPending = false;
+          renderAllPdfPageLayers();
+        }
         return null;
       });
     state.pdfPrefetchPromise = p;
@@ -590,12 +606,19 @@
       }
     }
     if (safePartial.buildId && safePartial.buildId !== prevBuildId) {
+      if (prevBuildId) {
+        // New recompile detected: invalidate previous build's page hashes until prefetch completes
+        state.currentPageHashes = {};
+        state.currentPageHashesLoaded = false;
+        state.currentContentHash = null;
+        state.relocatedMap.clear();
+      }
       if (!state.currentPageHashesLoaded && state.currentBuildFingerprint !== safePartial.buildId) {
         state.currentBuildFingerprint = safePartial.buildId;
       }
       buildChanged = true;
     }
-    if (pdfReady) {
+    if (pdfReady && (safePartial.pdfUrl || !prevBuildId)) {
       schedulePdfPrefetch();
     }
     if (buildChanged) {
@@ -1315,6 +1338,19 @@
         },
       });
       toast.appendChild(undoBtn);
+    }
+
+    if (options.action && options.action.label && typeof options.action.onClick === 'function') {
+      const actBtn = el('button', {
+        type: 'button',
+        className: 'ola-toast-undo',
+        text: options.action.label,
+        onClick: async () => {
+          dismiss();
+          await options.action.onClick();
+        },
+      });
+      toast.appendChild(actBtn);
     }
 
     toastWrap.appendChild(toast);
@@ -2340,6 +2376,12 @@
   // ---------------------------------------------------------------------------
   // PDF Page Layers, Smart Non-Text Drag-to-Box, and Forced Box Mode
   // ---------------------------------------------------------------------------
+  function openDiffPage(commentId = null) {
+    const qs = new URLSearchParams({ project: projectId });
+    if (commentId) qs.set('comment', commentId);
+    window.open(`/_annotator/static/diff.html?${qs.toString()}`, '_blank', 'noopener');
+  }
+
   function isStalePdfComment(comment) {
     if (!comment.build_fingerprint) return false;
     if (comment.build_fingerprint.startsWith('ph1:')) {
@@ -2355,6 +2397,376 @@
     const curBuildId = state.compileMeta.buildId || state.currentBuildFingerprint;
     if (!curBuildId) return false;
     return comment.build_fingerprint !== curBuildId;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Exact Text-Layer Relocation for Stale pdf_text Comments
+  // ---------------------------------------------------------------------------
+  const RELOC_CHAR_MAP = {
+    '\ufb00': 'ff',
+    '\ufb01': 'fi',
+    '\ufb02': 'fl',
+    '\ufb03': 'ffi',
+    '\ufb04': 'ffl',
+    '\u2018': "'",
+    '\u2019': "'",
+    '\u201c': '"',
+    '\u201d': '"',
+    '\u00a0': ' ',
+    '\u00ad': '',
+    '\u200b': '',
+  };
+
+  function _normalizeRelocString(raw, dehyphen = false) {
+    if (!raw) return '';
+    let s = '';
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      s += Object.prototype.hasOwnProperty.call(RELOC_CHAR_MAP, ch) ? RELOC_CHAR_MAP[ch] : ch;
+    }
+    if (dehyphen) {
+      // Join line-broken hyphenated words (including ACL 3-digit line numbers before newline)
+      s = s.replace(/([A-Za-z])-\s*(?:\d{1,4}\s*)?(?:\r?\n|\s+)(?=[a-z])/g, '$1');
+      // Strip embedded ACL 3-digit margin line numbers glued to line breaks or adjacent words
+      s = s.replace(/\s*\d{3}\s*\r?\n/g, ' ');
+      s = s.replace(/(^|[\s,.;:—–-])\d{3}(?=[A-Za-z])/g, '$1 ');
+      s = s.replace(/([,.;:—–-])\d{3}(?=$|\s)/g, '$1');
+    }
+    return s.replace(/\s+/g, ' ').trim();
+  }
+
+  function _buildPageTextStream(pageEl, dehyphen = false) {
+    const textLayer = pageEl && pageEl.querySelector('.textLayer');
+    if (!textLayer) return null;
+    const pageRect = pageEl.getBoundingClientRect();
+    if (!pageRect.width || !pageRect.height) return null;
+
+    const entries = [];
+    const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const raw = node.nodeValue || '';
+      if (!raw) continue;
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const r = parent.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+
+      const trimmed = raw.trim();
+      const nx0 = (r.left - pageRect.left) / pageRect.width;
+      const ny0 = (r.top - pageRect.top) / pageRect.height;
+      const nx1 = (r.right - pageRect.left) / pageRect.width;
+      const ny1 = (r.bottom - pageRect.top) / pageRect.height;
+      const isPureNum = Boolean(trimmed && /^\d{1,4}$/.test(trimmed));
+      entries.push({ node, raw, trimmed, r, nx0, ny0, nx1, ny1, isPureNum });
+    }
+
+    // Estimate non-numeric body text horizontal envelope to filter ACL & NeurIPS/ICLR review line numbers
+    let bodyX0 = Infinity;
+    let bodyX1 = -Infinity;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e.trimmed || e.isPureNum) continue;
+      if (e.ny1 >= 0.055 && e.ny0 <= 0.91 && e.nx1 >= 0.05 && e.nx0 <= 0.95) {
+        if (e.nx0 < bodyX0) bodyX0 = e.nx0;
+        if (e.nx1 > bodyX1) bodyX1 = e.nx1;
+      }
+    }
+    if (!Number.isFinite(bodyX0) || !Number.isFinite(bodyX1)) {
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e.trimmed || e.isPureNum) continue;
+        if (e.nx0 < bodyX0) bodyX0 = e.nx0;
+        if (e.nx1 > bodyX1) bodyX1 = e.nx1;
+      }
+    }
+    const hasBodyBounds = Number.isFinite(bodyX0) && Number.isFinite(bodyX1) && bodyX1 > bodyX0;
+
+    const skipIdx = new Set();
+    const markAlignedMarginColumn = (candIndices) => {
+      if (candIndices.length < 4) return;
+      for (const key of ['nx1', 'nx0']) {
+        const vals = candIndices
+          .map((idx) => [entries[idx][key], idx])
+          .sort((a, b) => a[0] - b[0]);
+        let right = 0;
+        for (let left = 0; left < vals.length; left++) {
+          const anchor = vals[left][0];
+          while (right < vals.length && vals[right][0] - anchor <= 0.025) right++;
+          if (right - left >= 4) {
+            const yMids = [];
+            for (let k = left; k < right; k++) {
+              const e = entries[vals[k][1]];
+              yMids.push((e.ny0 + e.ny1) * 0.5);
+            }
+            yMids.sort((a, b) => a - b);
+            let distinctRows = 1;
+            let lastY = yMids[0];
+            for (let k = 1; k < yMids.length; k++) {
+              if (yMids[k] - lastY >= 0.006) {
+                distinctRows++;
+                lastY = yMids[k];
+              }
+            }
+            if (distinctRows >= 4) {
+              for (let k = left; k < right; k++) skipIdx.add(vals[k][1]);
+            }
+          }
+        }
+      }
+    };
+
+    if (hasBodyBounds) {
+      const leftCands = [];
+      const rightCands = [];
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e.isPureNum) continue;
+        if (e.nx1 < bodyX0 - 0.008 && e.nx1 < 0.24) leftCands.push(i);
+        else if (e.nx0 > bodyX1 + 0.008 && e.nx0 > 0.76) rightCands.push(i);
+      }
+      markAlignedMarginColumn(leftCands);
+      markAlignedMarginColumn(rightCands);
+    }
+
+    // Narrow outer-margin safety fallback for short pages (< 4 lines)
+    for (let i = 0; i < entries.length; i++) {
+      if (skipIdx.has(i)) continue;
+      const e = entries[i];
+      if (!e.isPureNum) continue;
+      const outsideLeft = !hasBodyBounds || e.nx1 < bodyX0 - 0.004;
+      const outsideRight = !hasBodyBounds || e.nx0 > bodyX1 + 0.004;
+      if (/^\d{3}$/.test(e.trimmed) && ((e.nx1 < 0.095 && outsideLeft) || (e.nx0 > 0.905 && outsideRight))) {
+        skipIdx.add(i);
+      } else if ((e.nx1 < 0.082 && outsideLeft) || (e.nx0 > 0.918 && outsideRight)) {
+        skipIdx.add(i);
+      }
+    }
+
+    const chars = [];
+    const map = [];
+    let prevRect = null;
+
+    for (let idx = 0; idx < entries.length; idx++) {
+      if (skipIdx.has(idx)) continue;
+      const { node: textNode, raw, trimmed, r } = entries[idx];
+
+      const newLine =
+        prevRect &&
+        Math.abs(r.top - prevRect.top) > Math.max(4, Math.min(r.height, prevRect.height) * 0.5);
+      const horizGap =
+        prevRect &&
+        !newLine &&
+        r.left - prevRect.right > Math.max(1.5, Math.min(r.height, prevRect.height) * 0.12);
+
+      if (
+        dehyphen &&
+        newLine &&
+        chars.length >= 2 &&
+        chars[chars.length - 1] === '-' &&
+        /[A-Za-z]/.test(chars[chars.length - 2]) &&
+        /^[a-z]/.test(trimmed)
+      ) {
+        chars.pop();
+        map.pop();
+      } else if ((newLine || horizGap) && chars.length > 0 && chars[chars.length - 1] !== ' ') {
+        chars.push(' ');
+        map.push(null);
+      }
+
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        const expanded = Object.prototype.hasOwnProperty.call(RELOC_CHAR_MAP, ch)
+          ? RELOC_CHAR_MAP[ch]
+          : ch;
+        for (let k = 0; k < expanded.length; k++) {
+          const ec = expanded[k];
+          if (/\s/.test(ec)) {
+            if (chars.length > 0 && chars[chars.length - 1] !== ' ') {
+              chars.push(' ');
+              map.push({ node: textNode, offset: i, srcLen: 1 });
+            }
+          } else {
+            chars.push(ec);
+            map.push({ node: textNode, offset: i, srcLen: 1 });
+          }
+        }
+      }
+      prevRect = r;
+    }
+
+    while (chars.length > 0 && chars[chars.length - 1] === ' ') {
+      chars.pop();
+      map.pop();
+    }
+    return { text: chars.join(''), map, pageRect };
+  }
+
+  function _scoreRelocContext(pageText, idx, quoteLen, normBefore, normAfter) {
+    let score = 0;
+    if (normBefore) {
+      const bWant = normBefore.replace(/\s+/g, '');
+      const bGot = pageText.slice(Math.max(0, idx - 80), idx).replace(/\s+/g, '');
+      const maxLen = Math.min(40, bWant.length, bGot.length);
+      let matched = 0;
+      while (
+        matched < maxLen &&
+        bWant[bWant.length - 1 - matched] === bGot[bGot.length - 1 - matched]
+      ) {
+        matched += 1;
+      }
+      score += matched;
+    }
+    if (normAfter) {
+      const aWant = normAfter.replace(/\s+/g, '');
+      const aGot = pageText.slice(idx + quoteLen, idx + quoteLen + 80).replace(/\s+/g, '');
+      const maxLen = Math.min(40, aWant.length, aGot.length);
+      let matched = 0;
+      while (matched < maxLen && aWant[matched] === aGot[matched]) {
+        matched += 1;
+      }
+      score += matched;
+    }
+    return score;
+  }
+
+  function _matchInTextStream(stream, normQuote, normBefore, normAfter) {
+    if (!stream || !stream.text || !normQuote || normQuote.length < 3) return null;
+    if (normQuote.length < 6 && !normBefore && !normAfter) return null;
+
+    const hits = [];
+    let pos = 0;
+    while (pos <= stream.text.length - normQuote.length) {
+      const found = stream.text.indexOf(normQuote, pos);
+      if (found < 0) break;
+      hits.push(found);
+      pos = found + 1;
+      if (hits.length > 16) return null;
+    }
+    if (hits.length === 0) return null;
+
+    if (hits.length === 1) {
+      const idx = hits[0];
+      if (normQuote.length < 12 && (normBefore || normAfter)) {
+        const sc = _scoreRelocContext(stream.text, idx, normQuote.length, normBefore, normAfter);
+        if (sc < 4) return null;
+      }
+      return { start: idx, end: idx + normQuote.length };
+    }
+
+    // Multiple occurrences on the page: require unambiguous context_before / context_after disambiguation
+    if (!normBefore && !normAfter) return null;
+    const scored = hits
+      .map((idx) => ({
+        idx,
+        score: _scoreRelocContext(stream.text, idx, normQuote.length, normBefore, normAfter),
+      }))
+      .sort((a, b) => b.score - a.score);
+
+    if (scored[0].score < 8 || scored[0].score - scored[1].score < 4) {
+      return null;
+    }
+    return { start: scored[0].idx, end: scored[0].idx + normQuote.length };
+  }
+
+  function _rangeToNormalizedBbox(stream, match, origBbox) {
+    let s = match.start;
+    let e = match.end - 1;
+    while (s <= e && !stream.map[s]) s += 1;
+    while (e >= s && !stream.map[e]) e -= 1;
+    if (s > e) return null;
+
+    const startRef = stream.map[s];
+    const endRef = stream.map[e];
+    if (!startRef || !endRef || !startRef.node.isConnected || !endRef.node.isConnected) return null;
+
+    try {
+      const range = document.createRange();
+      range.setStart(startRef.node, Math.min(startRef.offset, startRef.node.nodeValue.length));
+      range.setEnd(
+        endRef.node,
+        Math.min(endRef.offset + (endRef.srcLen || 1), endRef.node.nodeValue.length)
+      );
+      const pr = stream.pageRect;
+      const clientRects = Array.from(range.getClientRects()).filter(
+        (r) =>
+          r.width > 1 &&
+          r.height > 1 &&
+          r.right >= pr.left - 10 &&
+          r.left <= pr.right + 10 &&
+          r.bottom >= pr.top - 10 &&
+          r.top <= pr.bottom + 10
+      );
+      if (clientRects.length === 0) return null;
+
+      let minL = Infinity;
+      let minT = Infinity;
+      let maxR = -Infinity;
+      let maxB = -Infinity;
+      const highlightRects = [];
+      for (const r of clientRects) {
+        minL = Math.min(minL, r.left);
+        minT = Math.min(minT, r.top);
+        maxR = Math.max(maxR, r.right);
+        maxB = Math.max(maxB, r.bottom);
+        highlightRects.push({
+          x: clamp((r.left - pr.left) / pr.width, 0, 1),
+          y: clamp((r.top - pr.top) / pr.height, 0, 1),
+          w: clamp(r.width / pr.width, 0.001, 1),
+          h: clamp(r.height / pr.height, 0.001, 1),
+        });
+      }
+
+      const bbox = {
+        x: clamp((minL - pr.left) / pr.width, 0, 1),
+        y: clamp((minT - pr.top) / pr.height, 0, 1),
+        w: clamp((maxR - minL) / pr.width, 0.002, 1),
+        h: clamp((maxB - minT) / pr.height, 0.002, 1),
+      };
+
+      const maxAllowedH = Math.max(0.35, ((origBbox && origBbox.h) || 0) * 2.5);
+      if (bbox.w <= 0.002 || bbox.h <= 0.002 || bbox.w > 0.98 || bbox.h > maxAllowedH) {
+        return null;
+      }
+      return { bbox, highlightRects };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function relocateStalePdfText(pageEl, comment) {
+    if (!pageEl || !comment || comment.target_type !== 'pdf_text' || !comment.quote) return null;
+
+    // Pass 1: exact whitespace-normalized match
+    const exactStream = _buildPageTextStream(pageEl, false);
+    if (!exactStream || !exactStream.text) return null;
+
+    const exactQuote = _normalizeRelocString(comment.quote, false);
+    const exactBefore = _normalizeRelocString(comment.context_before || '', false);
+    const exactAfter = _normalizeRelocString(comment.context_after || '', false);
+    const exactHit = _matchInTextStream(exactStream, exactQuote, exactBefore, exactAfter);
+    if (exactHit) {
+      return _rangeToNormalizedBbox(exactStream, exactHit, comment.bbox);
+    }
+
+    // Pass 2: de-hyphenated & margin-line-number-cleaned match (handles column reflow)
+    const cleanQuote = _normalizeRelocString(comment.quote, true);
+    if (!cleanQuote || cleanQuote === exactQuote) {
+      // Even if quote itself didn't change, the target page might have newly hyphenated it
+      const dehyStream = _buildPageTextStream(pageEl, true);
+      if (!dehyStream || dehyStream.text === exactStream.text) return null;
+      const dehyBefore = _normalizeRelocString(comment.context_before || '', true);
+      const dehyAfter = _normalizeRelocString(comment.context_after || '', true);
+      const dehyHit = _matchInTextStream(dehyStream, cleanQuote, dehyBefore, dehyAfter);
+      return dehyHit ? _rangeToNormalizedBbox(dehyStream, dehyHit, comment.bbox) : null;
+    }
+
+    const dehyStream = _buildPageTextStream(pageEl, true);
+    if (!dehyStream || !dehyStream.text) return null;
+    const dehyBefore = _normalizeRelocString(comment.context_before || '', true);
+    const dehyAfter = _normalizeRelocString(comment.context_after || '', true);
+    const dehyHit = _matchInTextStream(dehyStream, cleanQuote, dehyBefore, dehyAfter);
+    return dehyHit ? _rangeToNormalizedBbox(dehyStream, dehyHit, comment.bbox) : null;
   }
 
   function isPointOnPdfText(clientX, clientY, target, pageEl) {
@@ -2637,8 +3049,13 @@
     }
   }
 
-  function buildBoxPinElement(c, containerEl, zIndex, makeDrawCtx) {
-    const stale = (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') && isStalePdfComment(c);
+  function buildBoxPinElement(c, containerEl, zIndex, makeDrawCtx, opts = {}) {
+    const relocated = Boolean(opts && opts.relocated);
+    const renderBbox = (opts && opts.bbox) || c.bbox;
+    const stale =
+      !relocated &&
+      (c.target_type === 'pdf_region' || c.target_type === 'pdf_text') &&
+      isStalePdfComment(c);
     const activeId = state.spotlightCommentId || state.flashingCommentId;
     const isSpot = Boolean(activeId && activeId === c.id);
 
@@ -2650,22 +3067,25 @@
       text: c.short_id,
     });
 
+    const badgeNote = relocated ? ` (${t('relocatedBuild')})` : stale ? ` (${t('staleBuild')})` : '';
+
     const pin = el(
       'div',
       {
-        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${isPrivate ? ' ola-box-private' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
+        className: `ola-box-pin${c.target_type === 'pdf_text' ? ' ola-box-text' : ''}${isPrivate ? ' ola-box-private' : ''}${relocated ? ' ola-box-relocated' : ''}${stale ? ' ola-box-stale' : ''}${isSpot ? ' ola-spotlight' : ''}${state.flashingCommentId === c.id ? ' ola-flash' : ''}`,
         dataset: {
           commentId: c.id,
           shortId: c.short_id,
           visibility: c.visibility || 'public',
           stale: stale ? '1' : '0',
+          relocated: relocated ? '1' : '0',
         },
-        title: `[${c.short_id}]${stale ? ` (${t('staleBuild')})` : ''} ${c.comment}`,
+        title: `[${c.short_id}]${badgeNote} ${c.comment}`,
         style: { zIndex: String(zIndex) },
       },
       tagEl
     );
-    applyBoxStyles(pin, c.bbox);
+    applyBoxStyles(pin, renderBbox);
 
     pin.addEventListener('mouseenter', () => {
       if (!state.isDrawingBox) setSpotlight(c.id);
@@ -2731,34 +3151,90 @@
     const layer = bindPdfPageLayer(pageEl);
     if (!layer) return;
     const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+    const pKey = String(pageNum);
+    const curPageHash = (state.currentPageHashes && state.currentPageHashes[pKey]) || '';
 
-    const visibleComments = getVisibleComments()
-      .filter((c) => {
-        if (c.status !== 'open') return false;
-        if (c.target_type !== 'pdf_region' && c.target_type !== 'pdf_text') return false;
-        if (c.page !== pageNum) return false;
-        if (!c.bbox) return false;
-        // Keep stale / legacy-build comments visible as muted dashed boxes (.ola-box-stale)
-        // instead of vanishing when a page changes or for pre-ph1 comments.
-        return true;
-      })
-      // Keep stale dashed pins beneath fresh pins, and within each tier sort by inverse area
-      // so smaller nested boxes always stay clickable on top!
-      .sort((a, b) => {
-        const staleA = isStalePdfComment(a) ? 0 : 1;
-        const staleB = isStalePdfComment(b) ? 0 : 1;
-        if (staleA !== staleB) return staleA - staleB;
-        const areaA = (a.bbox.w || 0) * (a.bbox.h || 0);
-        const areaB = (b.bbox.w || 0) * (b.bbox.h || 0);
-        return areaB - areaA || String(a.short_id).localeCompare(String(b.short_id));
-      });
+    // Defer rendering PDF pins briefly while prefetch-pdf computes the new build's page hashes
+    // so outdated coordinates never flash misaligned on a newly compiled PDF.
+    if (state.pdfHashesPending) {
+      if (layer.dataset.renderSig !== 'pending') {
+        layer.dataset.renderSig = 'pending';
+        const activeDraftEl = state.draft && state.draft.containerEl === layer ? state.draft.boxEl : null;
+        layer.textContent = '';
+        if (activeDraftEl) layer.appendChild(activeDraftEl);
+      }
+      return;
+    }
+
+    const candidates = getVisibleComments().filter((c) => {
+      if (c.status !== 'open') return false;
+      if (c.target_type !== 'pdf_region' && c.target_type !== 'pdf_text') return false;
+      if (c.page !== pageNum) return false;
+      return Boolean(c.bbox || (c.target_type === 'pdf_text' && c.quote));
+    });
+
+    const textLayer = pageEl.querySelector('.textLayer');
+    const textLen = textLayer ? (textLayer.textContent || '').length : 0;
+
+    // Resolve which comments are valid on this page:
+    // - Fresh (exact page hash / current build match): draw at original coordinates
+    // - Stale pdf_text: attempt exact unique relocation in current page textLayer; draw only if matched
+    // - Stale pdf_region or unrelocatable pdf_text: NEVER draw misaligned boxes on new PDF canvas
+    const itemsToRender = [];
+    let relocChanged = false;
+
+    for (const c of candidates) {
+      const stale = isStalePdfComment(c);
+      if (!stale) {
+        if (state.relocatedMap.delete(c.id)) relocChanged = true;
+        if (c.bbox) {
+          itemsToRender.push({ comment: c, bbox: c.bbox, relocated: false });
+        }
+        continue;
+      }
+
+      if (c.target_type === 'pdf_text' && c.quote && textLen > 0) {
+        const reloc = relocateStalePdfText(pageEl, c);
+        if (reloc && reloc.bbox) {
+          const prev = state.relocatedMap.get(c.id);
+          if (
+            !prev ||
+            prev.page !== pageNum ||
+            prev.pageHash !== curPageHash ||
+            Math.abs(prev.bbox.x - reloc.bbox.x) > 0.001 ||
+            Math.abs(prev.bbox.y - reloc.bbox.y) > 0.001
+          ) {
+            state.relocatedMap.set(c.id, { page: pageNum, bbox: reloc.bbox, pageHash: curPageHash });
+            relocChanged = true;
+          }
+          itemsToRender.push({ comment: c, bbox: reloc.bbox, relocated: true });
+          continue;
+        }
+      }
+
+      // Stale pdf_region or unrelocatable pdf_text: keep in sidebar drawer only, never draw skewed box
+      if (c.target_type !== 'pdf_text' || textLen > 0) {
+        if (state.relocatedMap.delete(c.id)) relocChanged = true;
+      }
+    }
+
+    // Keep relocated pins beneath fresh pins, and within each tier sort by inverse area
+    // so smaller nested boxes always stay clickable on top!
+    itemsToRender.sort((a, b) => {
+      const tierA = a.relocated ? 0 : 1;
+      const tierB = b.relocated ? 0 : 1;
+      if (tierA !== tierB) return tierA - tierB;
+      const areaA = (a.bbox.w || 0) * (a.bbox.h || 0);
+      const areaB = (b.bbox.w || 0) * (b.bbox.h || 0);
+      return areaB - areaA || String(a.comment.short_id).localeCompare(String(b.comment.short_id));
+    });
 
     const sig =
-      `iso:${state.isolationMode ? 1 : 0}|` +
-      visibleComments
+      `iso:${state.isolationMode ? 1 : 0}|h:${curPageHash}|hl:${state.currentPageHashesLoaded ? 1 : 0}|b:${state.compileMeta.buildId || ''}|tl:${textLen}|` +
+      itemsToRender
         .map(
-          (c) =>
-            `${c.id}:${c.short_id}:${c.visibility || 'public'}:${isStalePdfComment(c) ? 1 : 0}:${state.flashingCommentId === c.id ? 1 : 0}`
+          (item) =>
+            `${item.comment.id}:${item.comment.short_id}:${item.comment.visibility || 'public'}:r${item.relocated ? 1 : 0}:${item.bbox.x.toFixed(3)},${item.bbox.y.toFixed(3)},${item.bbox.w.toFixed(3)},${item.bbox.h.toFixed(3)}:${state.flashingCommentId === item.comment.id ? 1 : 0}`
         )
         .join('|');
     if (layer.dataset.renderSig === sig) {
@@ -2785,13 +3261,20 @@
       };
     };
 
-    visibleComments.forEach((c, idx) => {
-      const pin = buildBoxPinElement(c, layer, 10 + idx, makePdfDrawCtx);
+    itemsToRender.forEach((item, idx) => {
+      const pin = buildBoxPinElement(item.comment, layer, 10 + idx, makePdfDrawCtx, {
+        bbox: item.bbox,
+        relocated: item.relocated,
+      });
       layer.appendChild(pin);
     });
 
     layoutContainerTags(layer);
     applySpotlightClasses();
+
+    if (relocChanged && state.drawerOpen && !state.tokenPanelOpen) {
+      renderDrawerBody();
+    }
   }
 
   function renderAllPdfPageLayers() {
@@ -3355,6 +3838,20 @@
       toggleWrap.appendChild(ctxBtn);
     }
 
+    const diffBarBtn = options.diffCommentId
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'ola-btn',
+            dataset: { testid: 'ola-lightbox-diff-btn' },
+            onClick: () => openDiffPage(options.diffCommentId),
+          },
+          ICONS.diff(),
+          el('span', { text: t('viewInDiffBtn') })
+        )
+      : null;
+
     lightboxEl = el(
       'div',
       {
@@ -3370,11 +3867,16 @@
           'div',
           { className: 'ola-lightbox-bar' },
           el('strong', { text: options.title || t('imagePreviewTitle') }),
-          options.cropUrl && options.contextUrl ? toggleWrap : null,
           el(
-            'button',
-            { type: 'button', className: 'ola-icon-btn', onClick: closeLightbox },
-            ICONS.close()
+            'div',
+            { className: 'ola-btn-row' },
+            options.cropUrl && options.contextUrl ? toggleWrap : null,
+            diffBarBtn,
+            el(
+              'button',
+              { type: 'button', className: 'ola-icon-btn', onClick: closeLightbox },
+              ICONS.close()
+            )
           )
         ),
         el('div', { className: 'ola-lightbox-img-wrap' }, imgEl)
@@ -3404,16 +3906,72 @@
   }
 
   function flashCommentTarget(comment) {
-    state.flashingCommentId = comment.id;
-    applySpotlightClasses();
-
     if (comment.target_type === 'pdf_region' || comment.target_type === 'pdf_text') {
+      const stale = isStalePdfComment(comment);
+      const relocated = stale && state.relocatedMap.has(comment.id);
+
+      if (stale && !relocated) {
+        // Outdated pdf_region (or any stale comment with saved crop/context screenshot):
+        // Show its original saved screenshot in Lightbox with a direct link to Diff!
+        if (comment.crop_url || comment.context_url) {
+          openLightbox({
+            title: `[${comment.short_id}] ${t('pdfPageShort', { page: comment.page })} · ${t('staleBuild')}`,
+            initialUrl: comment.crop_url || comment.context_url,
+            cropUrl: comment.crop_url,
+            contextUrl: comment.context_url,
+            diffCommentId: comment.id,
+          });
+          return;
+        }
+
+        // Stale pdf_text without screenshot: scroll to page; if textLayer wasn't rendered yet,
+        // give PDF.js a moment to render & try relocation, else guide user to Diff.
+        const pageEl = document.querySelector(`.pdfViewer .page[data-page-number="${comment.page}"]`);
+        if (pageEl) {
+          pageEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          renderPdfPageLayer(pageEl);
+        }
+        const checkAfterScroll = () => {
+          if (pageEl) renderPdfPageLayer(pageEl);
+          if (state.relocatedMap.has(comment.id)) {
+            state.flashingCommentId = comment.id;
+            applySpotlightClasses();
+            setTimeout(() => {
+              if (state.flashingCommentId === comment.id) {
+                state.flashingCommentId = null;
+                renderAllPdfPageLayers();
+                applySpotlightClasses();
+              }
+            }, 3000);
+          } else {
+            showToast(t('outdatedHiddenToast', { id: comment.short_id }), {
+              duration: 5000,
+              action: {
+                label: t('viewInDiffBtn'),
+                onClick: () => openDiffPage(comment.id),
+              },
+            });
+          }
+        };
+        const tl = pageEl && pageEl.querySelector('.textLayer');
+        if (tl && (tl.textContent || '').trim().length > 0) {
+          checkAfterScroll();
+        } else {
+          setTimeout(checkAfterScroll, 350);
+        }
+        return;
+      }
+
+      state.flashingCommentId = comment.id;
+      applySpotlightClasses();
       const pageEl = document.querySelector(`.pdfViewer .page[data-page-number="${comment.page}"]`);
       if (pageEl) {
         pageEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         renderPdfPageLayer(pageEl);
       }
     } else if (comment.target_type === 'image_file') {
+      state.flashingCommentId = comment.id;
+      applySpotlightClasses();
       if (state.activeImagePath !== comment.file_path) {
         clickFileTreeItem(comment.file_path);
       }
@@ -3422,6 +3980,8 @@
         renderImageOverlayBoxes();
       }, 250);
     } else if (comment.target_type === 'tex_selection') {
+      state.flashingCommentId = comment.id;
+      applySpotlightClasses();
       const curPath = resolveFilePath(null, 'doc');
       if (comment.file_path && curPath !== comment.file_path) {
         clickFileTreeItem(comment.file_path);
@@ -3513,10 +4073,7 @@
       className: 'ola-icon-btn',
       dataset: { testid: 'ola-diff-open-btn' },
       title: t('diffBtnTitle'),
-      onClick: () => {
-        const diffUrl = `/_annotator/static/diff.html?project=${encodeURIComponent(projectId)}`;
-        window.open(diffUrl, '_blank', 'noopener');
-      },
+      onClick: () => openDiffPage(),
     },
     ICONS.diff()
   );
@@ -4195,13 +4752,40 @@
       );
     }
     if (stale) {
-      metaChips.push(
-        el('span', {
-          className: 'ola-chip ola-chip-warn',
-          dataset: { testid: 'ola-stale-chip' },
-          text: t('staleBuild'),
-        })
-      );
+      const isRelocated = state.relocatedMap.has(c.id);
+      if (isRelocated) {
+        metaChips.push(
+          el('span', {
+            className: 'ola-chip ola-chip-relocated',
+            dataset: { testid: 'ola-relocated-chip' },
+            text: t('relocatedBuild'),
+          })
+        );
+      } else {
+        metaChips.push(
+          el('span', {
+            className: 'ola-chip ola-chip-warn',
+            dataset: { testid: 'ola-stale-chip' },
+            text: t('staleBuild'),
+          })
+        );
+        metaChips.push(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'ola-chip ola-chip-diff-link',
+              dataset: { testid: 'ola-card-diff-btn' },
+              title: t('viewInDiffBtn'),
+              onClick: (e) => {
+                e.stopPropagation();
+                openDiffPage(c.id);
+              },
+            },
+            t('viewInDiffBtn')
+          )
+        );
+      }
     }
 
     const textNode = el('div', { className: 'ola-card-text', text: c.comment });
@@ -4356,6 +4940,7 @@
               initialUrl: c.crop_url,
               cropUrl: c.crop_url,
               contextUrl: c.context_url,
+              diffCommentId: stale ? c.id : null,
             });
           },
         },
@@ -5057,6 +5642,8 @@
       currentPageHashes: { ...state.currentPageHashes },
       currentPageHashesLoaded: state.currentPageHashesLoaded,
       currentPageHashesBuildId: state.currentPageHashesBuildId,
+      pdfHashesPending: state.pdfHashesPending,
+      relocatedCommentIds: Array.from(state.relocatedMap.keys()),
       compileMeta: { ...state.compileMeta },
       counts: { ...state.counts },
       commentCount: getVisibleComments().length,
@@ -5073,6 +5660,8 @@
     waitForPending: () => Promise.all(Array.from(state.pendingUploads)),
     waitForPdfHashes: () => state.pdfPrefetchPromise || Promise.resolve(null),
     getBuildFingerprintForPage,
+    isStalePdfComment,
+    relocateStalePdfText,
     selectMainOutputPdf,
     isMainOutputPdfUrl,
     refreshComments,
@@ -5093,10 +5682,13 @@
         }
         state.currentPageHashes = next;
         state.currentPageHashesLoaded = true;
+        state.pdfHashesPending = false;
+        state.relocatedMap.clear();
         renderAllPdfPageLayers();
         if (state.drawerOpen && !state.tokenPanelOpen) renderDrawerBody();
         return;
       }
+      state.pdfHashesPending = false;
       updateCompileMeta({ buildId: fp });
     },
   };

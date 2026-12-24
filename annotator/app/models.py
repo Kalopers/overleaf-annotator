@@ -33,6 +33,7 @@ class CommentCreatePayload(BaseModel):
     page: Optional[int] = Field(default=None, ge=1)
     build_fingerprint: Optional[str] = Field(default=None, max_length=200)
     pdf_url: Optional[str] = Field(default=None, max_length=2000)
+    snapshot_id: Optional[str] = Field(default=None, max_length=120)
     nearby_text: Optional[str] = Field(default=None, max_length=4000)
 
     # Geometry

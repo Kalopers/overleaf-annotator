@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -24,6 +25,9 @@ from .config import (
 from .storage import ensure_valid_project_id
 
 logger = logging.getLogger("annotator.pdf_hd")
+
+# libpdfium is NOT thread-safe across concurrent threads; guard all pdfium calls process-wide
+PDFIUM_LOCK = threading.Lock()
 
 # Maps "{project_id}:{short_id}" -> asyncio.Task currently upgrading crop/context to HD
 _inflight_hd_tasks: dict[str, asyncio.Task] = {}
@@ -76,6 +80,28 @@ def validate_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
     if not pattern.match(path):
         return None
     return raw
+
+
+def extract_snapshot_id_from_pdf_url(project_id: str, pdf_url: Optional[str]) -> Optional[str]:
+    """Extract snapshot_id if pdf_url points to this project's local snapshot PDF endpoint."""
+    if not pdf_url or not isinstance(pdf_url, str):
+        return None
+    raw = pdf_url.strip()
+    if not raw.startswith("/") or raw.startswith("//"):
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme or parsed.netloc:
+        return None
+    path = parsed.path or ""
+    if ".." in path.split("/"):
+        return None
+    pid = ensure_valid_project_id(project_id)
+    pattern = re.compile(
+        rf"^/(?:_annotator/)?api/projects/{re.escape(pid)}/snapshots/([A-Za-z0-9_.:-]{{1,120}})/pdf$",
+        re.IGNORECASE,
+    )
+    m = pattern.match(path)
+    return m.group(1) if m else None
 
 
 def _pdf_cache_path(project_id: str, build_fingerprint: Optional[str], pdf_url: str) -> Path:
@@ -156,64 +182,65 @@ def _compute_pdf_hashes_sync(pdf_path: Path) -> dict[str, Any]:
     so identical recompiles always produce identical hashes, while any text, figure,
     or layout change immediately invalidates only the affected page(s).
     """
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
-        total_pages = len(pdf)
-        page_hashes: dict[str, str] = {}
-        doc_hasher = hashlib.sha256()
-        doc_hasher.update(f"v{_HASH_SCHEMA_VERSION}|pages:{total_pages}\n".encode("utf-8"))
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        try:
+            total_pages = len(pdf)
+            page_hashes: dict[str, str] = {}
+            doc_hasher = hashlib.sha256()
+            doc_hasher.update(f"v{_HASH_SCHEMA_VERSION}|pages:{total_pages}\n".encode("utf-8"))
 
-        for idx in range(total_pages):
-            page = pdf[idx]
-            try:
-                pw, ph = page.get_size()
-                text_str = ""
+            for idx in range(total_pages):
+                page = pdf[idx]
                 try:
-                    textpage = page.get_textpage()
-                    try:
-                        text_str = textpage.get_text_bounded() or ""
-                    finally:
-                        textpage.close()
-                except Exception:
+                    pw, ph = page.get_size()
                     text_str = ""
+                    try:
+                        textpage = page.get_textpage()
+                        try:
+                            text_str = textpage.get_text_bounded() or ""
+                        finally:
+                            textpage.close()
+                    except Exception:
+                        text_str = ""
 
-                # 72 DPI (1px = 1pt) grayscale bitmap: fast (~4-8ms/page) and deterministic
-                scale = 1.0
-                max_dim = max(pw, ph, 1.0)
-                if max_dim > 1200.0:
-                    scale = 1200.0 / max_dim
+                    # 72 DPI (1px = 1pt) grayscale bitmap: fast (~4-8ms/page) and deterministic
+                    scale = 1.0
+                    max_dim = max(pw, ph, 1.0)
+                    if max_dim > 1200.0:
+                        scale = 1200.0 / max_dim
 
-                bitmap = page.render(
-                    scale=scale,
-                    grayscale=True,
-                    fill_color=(255, 255, 255, 255),
-                )
-                try:
-                    pil_gray = bitmap.to_pil().convert("L")
-                    bw, bh = pil_gray.size
-                    raw_bytes = pil_gray.tobytes()
+                    bitmap = page.render(
+                        scale=scale,
+                        grayscale=True,
+                        fill_color=(255, 255, 255, 255),
+                    )
+                    try:
+                        pil_gray = bitmap.to_pil().convert("L")
+                        bw, bh = pil_gray.size
+                        raw_bytes = pil_gray.tobytes()
+                    finally:
+                        bitmap.close()
+
+                    h = hashlib.sha256()
+                    h.update(f"{round(pw, 1)}x{round(ph, 1)}|{bw}x{bh}\n".encode("utf-8"))
+                    h.update(text_str.encode("utf-8", errors="ignore"))
+                    h.update(b"\x00")
+                    h.update(raw_bytes)
+                    phash = f"ph1:{h.hexdigest()[:16]}"
+                    page_hashes[str(idx + 1)] = phash
+                    doc_hasher.update(f"{idx + 1}:{phash}\n".encode("utf-8"))
                 finally:
-                    bitmap.close()
+                    page.close()
 
-                h = hashlib.sha256()
-                h.update(f"{round(pw, 1)}x{round(ph, 1)}|{bw}x{bh}\n".encode("utf-8"))
-                h.update(text_str.encode("utf-8", errors="ignore"))
-                h.update(b"\x00")
-                h.update(raw_bytes)
-                phash = f"ph1:{h.hexdigest()[:16]}"
-                page_hashes[str(idx + 1)] = phash
-                doc_hasher.update(f"{idx + 1}:{phash}\n".encode("utf-8"))
-            finally:
-                page.close()
-
-        return {
-            "v": _HASH_SCHEMA_VERSION,
-            "page_count": total_pages,
-            "content_hash": f"ch1:{doc_hasher.hexdigest()[:16]}",
-            "page_hashes": page_hashes,
-        }
-    finally:
-        pdf.close()
+            return {
+                "v": _HASH_SCHEMA_VERSION,
+                "page_count": total_pages,
+                "content_hash": f"ch1:{doc_hasher.hexdigest()[:16]}",
+                "page_hashes": page_hashes,
+            }
+        finally:
+            pdf.close()
 
 
 def get_cached_pdf_path(
@@ -379,102 +406,105 @@ def _render_hd_sync(
     upgrade_context: bool,
 ) -> dict:
     """Render 260 DPI clipped crop (and optional 150 DPI red-boxed context) via pypdfium2 (Apache-2.0/BSD)."""
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
-        total_pages = len(pdf)
-        if page_num < 1 or page_num > total_pages:
-            raise ValueError(f"Page {page_num} out of bounds (1..{total_pages})")
-        page = pdf[page_num - 1]
+    bx = max(0.0, min(1.0, float(bbox["x"])))
+    by = max(0.0, min(1.0, float(bbox["y"])))
+    bw = max(0.002, min(1.0 - bx, float(bbox["w"])))
+    bh = max(0.002, min(1.0 - by, float(bbox["h"])))
+
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
         try:
-            pw, ph = page.get_size()
-            bx = max(0.0, min(1.0, float(bbox["x"])))
-            by = max(0.0, min(1.0, float(bbox["y"])))
-            bw = max(0.002, min(1.0 - bx, float(bbox["w"])))
-            bh = max(0.002, min(1.0 - by, float(bbox["h"])))
-
-            # pypdfium2 crop=(left, bottom, right, top) trims margins from each page edge in PDF points
-            left_trim = bx * pw
-            right_trim = max(0.0, (1.0 - bx - bw) * pw)
-            top_trim = by * ph
-            bottom_trim = max(0.0, (1.0 - by - bh) * ph)
-
-            clip_w_pt = max(1.0, pw - left_trim - right_trim)
-            clip_h_pt = max(1.0, ph - top_trim - bottom_trim)
-
-            base_scale = PDF_HD_DPI / 72.0
-            max_est = max(clip_w_pt * base_scale, clip_h_pt * base_scale, 1.0)
-            scale = (
-                base_scale * (PDF_HD_MAX_DIM / max_est)
-                if max_est > PDF_HD_MAX_DIM
-                else base_scale
-            )
-
-            bitmap = page.render(
-                scale=scale,
-                crop=(left_trim, bottom_trim, right_trim, top_trim),
-                fill_color=(255, 255, 255, 255),
-            )
+            total_pages = len(pdf)
+            if page_num < 1 or page_num > total_pages:
+                raise ValueError(f"Page {page_num} out of bounds (1..{total_pages})")
+            page = pdf[page_num - 1]
             try:
-                crop_img = bitmap.to_pil().convert("RGB")
-            finally:
-                bitmap.close()
+                pw, ph = page.get_size()
 
-            tmp_crop = crop_dest.with_name(f".{crop_dest.name}.hd.tmp")
-            crop_img.save(tmp_crop, format="PNG", compress_level=1)
-            tmp_crop.replace(crop_dest)
+                # pypdfium2 crop=(left, bottom, right, top) trims margins from each page edge in PDF points
+                left_trim = bx * pw
+                right_trim = max(0.0, (1.0 - bx - bw) * pw)
+                top_trim = by * ph
+                bottom_trim = max(0.0, (1.0 - by - bh) * ph)
 
-            result = {"crop_w": crop_img.width, "crop_h": crop_img.height}
+                clip_w_pt = max(1.0, pw - left_trim - right_trim)
+                clip_h_pt = max(1.0, ph - top_trim - bottom_trim)
 
-            # Also upgrade full-page context image if browser canvas was low-res (e.g. 65% zoom)
-            if upgrade_context and context_dest is not None:
-                ctx_scale = PDF_HD_CONTEXT_DPI / 72.0
-                max_page_est = max(pw * ctx_scale, ph * ctx_scale, 1.0)
-                if max_page_est > 1800:
-                    ctx_scale *= 1800.0 / max_page_est
+                base_scale = PDF_HD_DPI / 72.0
+                max_est = max(clip_w_pt * base_scale, clip_h_pt * base_scale, 1.0)
+                scale = (
+                    base_scale * (PDF_HD_MAX_DIM / max_est)
+                    if max_est > PDF_HD_MAX_DIM
+                    else base_scale
+                )
 
-                cbitmap = page.render(
-                    scale=ctx_scale,
+                bitmap = page.render(
+                    scale=scale,
+                    crop=(left_trim, bottom_trim, right_trim, top_trim),
                     fill_color=(255, 255, 255, 255),
                 )
                 try:
-                    ctx_img = cbitmap.to_pil().convert("RGB")
+                    crop_img = bitmap.to_pil().convert("RGB")
                 finally:
-                    cbitmap.close()
+                    bitmap.close()
 
-                cw, ch = ctx_img.size
-                overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-                draw = ImageDraw.Draw(overlay)
-                rx1 = int(bx * cw)
-                ry1 = int(by * ch)
-                rx2 = int((bx + bw) * cw)
-                ry2 = int((by + bh) * ch)
-                lw = max(3, int(cw * 0.004))
+                ctx_img: Optional[Image.Image] = None
+                if upgrade_context and context_dest is not None:
+                    ctx_scale = PDF_HD_CONTEXT_DPI / 72.0
+                    max_page_est = max(pw * ctx_scale, ph * ctx_scale, 1.0)
+                    if max_page_est > 1800:
+                        ctx_scale *= 1800.0 / max_page_est
 
-                draw.rectangle([rx1, ry1, rx2, ry2], fill=(239, 68, 68, 28))
-                draw.rectangle(
-                    [rx1 - 1, ry1 - 1, rx2 + 1, ry2 + 1],
-                    outline=(255, 255, 255, 235),
-                    width=lw + 2,
-                )
-                draw.rectangle([rx1, ry1, rx2, ry2], outline=(239, 68, 68, 255), width=lw)
-
-                composited = Image.alpha_composite(ctx_img.convert("RGBA"), overlay).convert("RGB")
-                tmp_ctx = context_dest.with_name(f".{context_dest.name}.hd.tmp")
-                if context_dest.suffix.lower() == ".webp":
-                    composited.save(tmp_ctx, format="WEBP", quality=88, method=1)
-                elif context_dest.suffix.lower() == ".png":
-                    composited.save(tmp_ctx, format="PNG", compress_level=1)
-                else:
-                    composited.save(tmp_ctx, format="JPEG", quality=88)
-                tmp_ctx.replace(context_dest)
-                result["ctx_w"] = cw
-                result["ctx_h"] = ch
-
-            return result
+                    cbitmap = page.render(
+                        scale=ctx_scale,
+                        fill_color=(255, 255, 255, 255),
+                    )
+                    try:
+                        ctx_img = cbitmap.to_pil().convert("RGB")
+                    finally:
+                        cbitmap.close()
+            finally:
+                page.close()
         finally:
-            page.close()
-    finally:
-        pdf.close()
+            pdf.close()
+
+    tmp_crop = crop_dest.with_name(f".{crop_dest.name}.hd.tmp")
+    crop_img.save(tmp_crop, format="PNG", compress_level=1)
+    tmp_crop.replace(crop_dest)
+
+    result = {"crop_w": crop_img.width, "crop_h": crop_img.height}
+
+    if ctx_img is not None and context_dest is not None:
+        cw, ch = ctx_img.size
+        overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        rx1 = int(bx * cw)
+        ry1 = int(by * ch)
+        rx2 = int((bx + bw) * cw)
+        ry2 = int((by + bh) * ch)
+        lw = max(3, int(cw * 0.004))
+
+        draw.rectangle([rx1, ry1, rx2, ry2], fill=(239, 68, 68, 28))
+        draw.rectangle(
+            [rx1 - 1, ry1 - 1, rx2 + 1, ry2 + 1],
+            outline=(255, 255, 255, 235),
+            width=lw + 2,
+        )
+        draw.rectangle([rx1, ry1, rx2, ry2], outline=(239, 68, 68, 255), width=lw)
+
+        composited = Image.alpha_composite(ctx_img.convert("RGBA"), overlay).convert("RGB")
+        tmp_ctx = context_dest.with_name(f".{context_dest.name}.hd.tmp")
+        if context_dest.suffix.lower() == ".webp":
+            composited.save(tmp_ctx, format="WEBP", quality=88, method=1)
+        elif context_dest.suffix.lower() == ".png":
+            composited.save(tmp_ctx, format="PNG", compress_level=1)
+        else:
+            composited.save(tmp_ctx, format="JPEG", quality=88)
+        tmp_ctx.replace(context_dest)
+        result["ctx_w"] = cw
+        result["ctx_h"] = ch
+
+    return result
 
 
 def schedule_hd_crop_upgrade(
@@ -488,12 +518,21 @@ def schedule_hd_crop_upgrade(
     crop_filename: Optional[str],
     context_filename: Optional[str],
     existing_context_width: int = 0,
+    local_pdf_path: Optional[Path] = None,
 ) -> bool:
-    if not pdf_url or not cookie_header or not crop_filename:
+    if not crop_filename:
         return False
-    safe_url = validate_pdf_url(project_id, pdf_url)
-    if not safe_url:
-        return False
+
+    safe_url: Optional[str] = None
+    if local_pdf_path is not None:
+        if not local_pdf_path.is_file():
+            return False
+    else:
+        if not pdf_url or not cookie_header:
+            return False
+        safe_url = validate_pdf_url(project_id, pdf_url)
+        if not safe_url:
+            return False
 
     pid = ensure_valid_project_id(project_id)
     project_dir = (ASSETS_DIR / pid).resolve()
@@ -505,10 +544,13 @@ def schedule_hd_crop_upgrade(
 
     async def _runner() -> None:
         try:
-            pdf_path = await fetch_or_get_cached_pdf(
-                pid, build_fingerprint, safe_url, cookie_header
-            )
-            if not pdf_path:
+            if local_pdf_path is not None:
+                pdf_path: Optional[Path] = local_pdf_path
+            else:
+                pdf_path = await fetch_or_get_cached_pdf(
+                    pid, build_fingerprint, safe_url or "", cookie_header or ""
+                )
+            if not pdf_path or not pdf_path.is_file():
                 return
             await asyncio.to_thread(
                 _render_hd_sync,
