@@ -2435,7 +2435,7 @@
     return s.replace(/\s+/g, ' ').trim();
   }
 
-  function _buildPageTextStream(pageEl, dehyphen = false) {
+  function collectPageTextEntries(pageEl) {
     const textLayer = pageEl && pageEl.querySelector('.textLayer');
     if (!textLayer) return null;
     const pageRect = pageEl.getBoundingClientRect();
@@ -2458,7 +2458,7 @@
       const nx1 = (r.right - pageRect.left) / pageRect.width;
       const ny1 = (r.bottom - pageRect.top) / pageRect.height;
       const isPureNum = Boolean(trimmed && /^\d{1,4}$/.test(trimmed));
-      entries.push({ node, raw, trimmed, r, nx0, ny0, nx1, ny1, isPureNum });
+      entries.push({ node, parent, raw, trimmed, r, nx0, ny0, nx1, ny1, isPureNum });
     }
 
     // Estimate non-numeric body text horizontal envelope to filter ACL & NeurIPS/ICLR review line numbers
@@ -2542,6 +2542,51 @@
         skipIdx.add(i);
       }
     }
+
+    return { textLayer, pageRect, entries, skipIdx };
+  }
+
+  function markPageMarginLineNumbers(pageEl) {
+    const textLayer = pageEl && pageEl.querySelector('.textLayer');
+    if (!textLayer) return;
+    const textLen = (textLayer.textContent || '').length;
+    if (textLen === 0) return;
+    const rect = pageEl.getBoundingClientRect();
+    const sig = `${textLen}:${Math.round(rect.width)}`;
+    if (textLayer.dataset.olaLinenoSig === sig) return;
+
+    // Clear previous display:none tags before re-measuring (e.g. after zoom/relayout)
+    textLayer.querySelectorAll('.ola-margin-lineno').forEach((elNode) => {
+      elNode.classList.remove('ola-margin-lineno');
+    });
+    const info = collectPageTextEntries(pageEl);
+    if (!info || info.entries.length === 0) return;
+    textLayer.dataset.olaLinenoSig = sig;
+
+    const skipParents = new Set();
+    for (const idx of info.skipIdx) {
+      const parent = info.entries[idx].parent;
+      if (
+        parent &&
+        parent !== textLayer &&
+        parent.tagName === 'SPAN' &&
+        /^\d{1,4}$/.test((parent.textContent || '').trim())
+      ) {
+        skipParents.add(parent);
+      }
+    }
+    textLayer.querySelectorAll('.ola-margin-lineno').forEach((elNode) => {
+      if (!skipParents.has(elNode)) elNode.classList.remove('ola-margin-lineno');
+    });
+    skipParents.forEach((elNode) => {
+      elNode.classList.add('ola-margin-lineno');
+    });
+  }
+
+  function _buildPageTextStream(pageEl, dehyphen = false) {
+    const info = collectPageTextEntries(pageEl);
+    if (!info) return null;
+    const { entries, skipIdx } = info;
 
     const chars = [];
     const map = [];
@@ -3237,6 +3282,7 @@
 
     const textLayer = pageEl.querySelector('.textLayer');
     const textLen = textLayer ? (textLayer.textContent || '').length : 0;
+    if (textLen > 0) markPageMarginLineNumbers(pageEl);
 
     // Resolve which comments are valid on this page:
     // - Fresh (exact page hash / current build match): draw at original coordinates
@@ -3540,43 +3586,154 @@
       const pageRect = pageEl.getBoundingClientRect();
       if (!pageRect.width || !pageRect.height) return;
 
-      const clientRects = Array.from(range.getClientRects()).filter(
-        (r) => r.width > 1 && r.height > 1
-      );
-      if (clientRects.length === 0) return;
+      markPageMarginLineNumbers(pageEl);
+      const pageInfo = collectPageTextEntries(pageEl);
 
+      let cleanQuote = '';
+      let contextBefore = '';
+      let contextAfter = '';
       let minL = Infinity;
       let minT = Infinity;
       let maxR = -Infinity;
       let maxB = -Infinity;
-      const highlightRects = [];
-      for (const r of clientRects) {
-        minL = Math.min(minL, r.left);
-        minT = Math.min(minT, r.top);
-        maxR = Math.max(maxR, r.right);
-        maxB = Math.max(maxB, r.bottom);
-        highlightRects.push({
-          x: clamp((r.left - pageRect.left) / pageRect.width, 0, 1),
-          y: clamp((r.top - pageRect.top) / pageRect.height, 0, 1),
-          w: clamp(r.width / pageRect.width, 0.001, 1),
-          h: clamp(r.height / pageRect.height, 0.001, 1),
-        });
+      let highlightRects = [];
+
+      if (pageInfo && pageInfo.entries.length > 0) {
+        const { entries, skipIdx } = pageInfo;
+        const streamParts = [];
+        const selectedParts = [];
+        let streamLen = 0;
+        let selStart = -1;
+        let selEnd = -1;
+        let prevRect = null;
+
+        for (let i = 0; i < entries.length; i++) {
+          if (skipIdx.has(i)) continue;
+          const { node, parent, raw, r } = entries[i];
+          if (parent && parent.classList && parent.classList.contains('ola-margin-lineno')) continue;
+
+          const newLine =
+            prevRect &&
+            Math.abs(r.top - prevRect.top) > Math.max(4, Math.min(r.height, prevRect.height) * 0.5);
+          const horizGap =
+            prevRect &&
+            !newLine &&
+            r.left - prevRect.right > Math.max(1.5, Math.min(r.height, prevRect.height) * 0.12);
+
+          if ((newLine || horizGap) && streamLen > 0) {
+            streamParts.push(' ');
+            streamLen += 1;
+          }
+          const collapsed = raw.replace(/\s+/g, ' ');
+          const nodeStart = streamLen;
+          streamParts.push(collapsed);
+          streamLen += collapsed.length;
+
+          let intersects = false;
+          try {
+            intersects = range.intersectsNode(node);
+            if (
+              intersects &&
+              node !== range.startContainer &&
+              node !== range.endContainer &&
+              (range.comparePoint(node, raw.length) < 0 || range.comparePoint(node, 0) > 0)
+            ) {
+              intersects = false;
+            }
+          } catch (_) {
+            intersects = false;
+          }
+
+          if (intersects) {
+            const subStart = node === range.startContainer ? clamp(range.startOffset, 0, raw.length) : 0;
+            const subEnd = node === range.endContainer ? clamp(range.endOffset, 0, raw.length) : raw.length;
+            if (subEnd > subStart) {
+              const piece = raw.slice(subStart, subEnd);
+              if (piece.trim().length > 0) {
+                if (selectedParts.length > 0 && (newLine || horizGap)) {
+                  selectedParts.push(' ');
+                }
+                selectedParts.push(piece);
+                const approxPrefix = raw.slice(0, subStart).replace(/\s+/g, ' ').length;
+                const approxLen = piece.replace(/\s+/g, ' ').length;
+                if (selStart < 0) selStart = nodeStart + approxPrefix;
+                selEnd = nodeStart + approxPrefix + approxLen;
+
+                try {
+                  const subRange = document.createRange();
+                  subRange.setStart(node, subStart);
+                  subRange.setEnd(node, subEnd);
+                  for (const cr of Array.from(subRange.getClientRects())) {
+                    if (cr.width <= 1 || cr.height <= 1) continue;
+                    minL = Math.min(minL, cr.left);
+                    minT = Math.min(minT, cr.top);
+                    maxR = Math.max(maxR, cr.right);
+                    maxB = Math.max(maxB, cr.bottom);
+                    highlightRects.push({
+                      x: clamp((cr.left - pageRect.left) / pageRect.width, 0, 1),
+                      y: clamp((cr.top - pageRect.top) / pageRect.height, 0, 1),
+                      w: clamp(cr.width / pageRect.width, 0.001, 1),
+                      h: clamp(cr.height / pageRect.height, 0.001, 1),
+                    });
+                  }
+                } catch (_) {}
+              }
+            }
+          }
+          prevRect = r;
+        }
+
+        cleanQuote = selectedParts.join('').replace(/\s+/g, ' ').trim();
+        const fullCleanText = streamParts.join('').replace(/\s+/g, ' ').trim();
+        if (cleanQuote && selStart >= 0 && selEnd >= selStart) {
+          const joinedRaw = streamParts.join('');
+          contextBefore = joinedRaw.slice(Math.max(0, selStart - 80), selStart).replace(/\s+/g, ' ').trim();
+          contextAfter = joinedRaw.slice(selEnd, selEnd + 80).replace(/\s+/g, ' ').trim();
+        } else if (cleanQuote) {
+          const idx = fullCleanText.indexOf(cleanQuote);
+          contextBefore = idx > 0 ? fullCleanText.slice(Math.max(0, idx - 80), idx).trim() : '';
+          contextAfter =
+            idx >= 0 ? fullCleanText.slice(idx + cleanQuote.length, idx + cleanQuote.length + 80).trim() : '';
+        }
       }
 
+      if (!cleanQuote || highlightRects.length === 0) {
+        const clientRects = Array.from(range.getClientRects()).filter(
+          (r) => r.width > 1 && r.height > 1
+        );
+        if (clientRects.length === 0) return;
+        cleanQuote = quote.replace(/\s+/g, ' ').trim();
+        highlightRects = [];
+        minL = Infinity;
+        minT = Infinity;
+        maxR = -Infinity;
+        maxB = -Infinity;
+        for (const r of clientRects) {
+          minL = Math.min(minL, r.left);
+          minT = Math.min(minT, r.top);
+          maxR = Math.max(maxR, r.right);
+          maxB = Math.max(maxB, r.bottom);
+          highlightRects.push({
+            x: clamp((r.left - pageRect.left) / pageRect.width, 0, 1),
+            y: clamp((r.top - pageRect.top) / pageRect.height, 0, 1),
+            w: clamp(r.width / pageRect.width, 0.001, 1),
+            h: clamp(r.height / pageRect.height, 0.001, 1),
+          });
+        }
+        const fullText = (textLayer.textContent || '').replace(/\s+/g, ' ');
+        const idx = fullText.indexOf(cleanQuote);
+        contextBefore = idx > 0 ? fullText.slice(Math.max(0, idx - 80), idx).trim() : '';
+        contextAfter =
+          idx >= 0 ? fullText.slice(idx + cleanQuote.length, idx + cleanQuote.length + 80).trim() : '';
+      }
+
+      highlightRects = normalizeTextHighlightRects(highlightRects);
       const bbox = {
         x: clamp((minL - pageRect.left) / pageRect.width, 0, 1),
         y: clamp((minT - pageRect.top) / pageRect.height, 0, 1),
         w: clamp((maxR - minL) / pageRect.width, 0.002, 1),
         h: clamp((maxB - minT) / pageRect.height, 0.002, 1),
       };
-
-      const fullText = (textLayer.textContent || '').replace(/\s+/g, ' ');
-      const normQuote = quote.replace(/\s+/g, ' ');
-      const idx = fullText.indexOf(normQuote);
-      const contextBefore = idx > 0 ? fullText.slice(Math.max(0, idx - 80), idx).trim() : '';
-      const contextAfter =
-        idx >= 0 ? fullText.slice(idx + normQuote.length, idx + normQuote.length + 80).trim() : '';
-
       const anchorRect = { left: minL, top: minT, right: maxR, bottom: maxB };
       const openPdfTextComposer = () => {
         const synctexPromise = lookupSyncTeX(pageEl, pageNum, bbox);
@@ -3587,7 +3744,7 @@
           pageEl,
           bbox,
           highlightRects,
-          quote,
+          quote: cleanQuote,
           contextBefore,
           contextAfter,
           synctexPromise,

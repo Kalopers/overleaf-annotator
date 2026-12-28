@@ -1728,3 +1728,12 @@ html, body {
     width: 320px;
   }
 }
+
+/* Keep ACL / NeurIPS / ICLR margin review line numbers unselectable during cross-line text selection */
+.old-page-stage .textLayer .old-margin-lineno {
+  display: none !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -moz-user-select: none !important;
+  pointer-events: none !important;
+}

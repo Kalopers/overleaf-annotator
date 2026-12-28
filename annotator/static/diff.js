@@ -1113,6 +1113,7 @@
         rec.stageEl.insertBefore(nextTextLayer, rec.commentsLayerEl);
       }
       rec.textLayerEl = nextTextLayer;
+      markDiffMarginLineNumbers(rec.stageEl, nextTextLayer);
 
       rec.mode = 'pdfjs';
       rec.renderedZoom = state.zoom;
@@ -1912,25 +1913,151 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Text Selection Annotation (pdf_text) — ACL Line-Number Safe Extraction
+  // Text Selection Annotation (pdf_text) — Adaptive Margin Line-Number Safe Extraction
   // ---------------------------------------------------------------------------
-  function isMarginLineNumberNode(textNode, stageRect) {
-    const trimmed = (textNode.nodeValue || '').trim();
-    if (!trimmed || !/^\d{1,4}$/.test(trimmed)) return false;
-    const parent = textNode.parentElement;
-    if (!parent) return false;
-    const r = parent.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) return false;
-    const nx0 = (r.left - stageRect.left) / stageRect.width;
-    const nx1 = (r.right - stageRect.left) / stageRect.width;
-    return nx1 < 0.095 || nx0 > 0.905;
+  function collectDiffTextEntries(stageEl, textLayerEl) {
+    const textLayer = textLayerEl || (stageEl && stageEl.querySelector('.textLayer'));
+    if (!textLayer || !stageEl) return null;
+    const stageRect = stageEl.getBoundingClientRect();
+    if (!stageRect.width || !stageRect.height) return null;
+
+    const entries = [];
+    const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const raw = node.nodeValue || '';
+      if (!raw) continue;
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const r = parent.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+
+      const trimmed = raw.trim();
+      const nx0 = (r.left - stageRect.left) / stageRect.width;
+      const ny0 = (r.top - stageRect.top) / stageRect.height;
+      const nx1 = (r.right - stageRect.left) / stageRect.width;
+      const ny1 = (r.bottom - stageRect.top) / stageRect.height;
+      const isPureNum = Boolean(trimmed && /^\d{1,4}$/.test(trimmed));
+      entries.push({ node, parent, raw, trimmed, r, nx0, ny0, nx1, ny1, isPureNum });
+    }
+
+    let bodyX0 = Infinity;
+    let bodyX1 = -Infinity;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e.trimmed || e.isPureNum) continue;
+      if (e.ny1 >= 0.055 && e.ny0 <= 0.91 && e.nx1 >= 0.05 && e.nx0 <= 0.95) {
+        if (e.nx0 < bodyX0) bodyX0 = e.nx0;
+        if (e.nx1 > bodyX1) bodyX1 = e.nx1;
+      }
+    }
+    if (!Number.isFinite(bodyX0) || !Number.isFinite(bodyX1)) {
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e.trimmed || e.isPureNum) continue;
+        if (e.nx0 < bodyX0) bodyX0 = e.nx0;
+        if (e.nx1 > bodyX1) bodyX1 = e.nx1;
+      }
+    }
+    const hasBodyBounds = Number.isFinite(bodyX0) && Number.isFinite(bodyX1) && bodyX1 > bodyX0;
+
+    const skipIdx = new Set();
+    const markAlignedMarginColumn = (candIndices) => {
+      if (candIndices.length < 4) return;
+      for (const key of ['nx1', 'nx0']) {
+        const vals = candIndices
+          .map((idx) => [entries[idx][key], idx])
+          .sort((a, b) => a[0] - b[0]);
+        let right = 0;
+        for (let left = 0; left < vals.length; left++) {
+          const anchor = vals[left][0];
+          while (right < vals.length && vals[right][0] - anchor <= 0.025) right++;
+          if (right - left >= 4) {
+            const yMids = [];
+            for (let k = left; k < right; k++) {
+              const e = entries[vals[k][1]];
+              yMids.push((e.ny0 + e.ny1) * 0.5);
+            }
+            yMids.sort((a, b) => a - b);
+            let distinctRows = 1;
+            let lastY = yMids[0];
+            for (let k = 1; k < yMids.length; k++) {
+              if (yMids[k] - lastY >= 0.006) {
+                distinctRows++;
+                lastY = yMids[k];
+              }
+            }
+            if (distinctRows >= 4) {
+              for (let k = left; k < right; k++) skipIdx.add(vals[k][1]);
+            }
+          }
+        }
+      }
+    };
+
+    if (hasBodyBounds) {
+      const leftCands = [];
+      const rightCands = [];
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e.isPureNum) continue;
+        if (e.nx1 < bodyX0 - 0.008 && e.nx1 < 0.24) leftCands.push(i);
+        else if (e.nx0 > bodyX1 + 0.008 && e.nx0 > 0.76) rightCands.push(i);
+      }
+      markAlignedMarginColumn(leftCands);
+      markAlignedMarginColumn(rightCands);
+    }
+
+    for (let i = 0; i < entries.length; i++) {
+      if (skipIdx.has(i)) continue;
+      const e = entries[i];
+      if (!e.isPureNum) continue;
+      const outsideLeft = !hasBodyBounds || e.nx1 < bodyX0 - 0.004;
+      const outsideRight = !hasBodyBounds || e.nx0 > bodyX1 + 0.004;
+      if (/^\d{3}$/.test(e.trimmed) && ((e.nx1 < 0.095 && outsideLeft) || (e.nx0 > 0.905 && outsideRight))) {
+        skipIdx.add(i);
+      } else if ((e.nx1 < 0.082 && outsideLeft) || (e.nx0 > 0.918 && outsideRight)) {
+        skipIdx.add(i);
+      }
+    }
+
+    return { textLayer, stageRect, entries, skipIdx };
+  }
+
+  function markDiffMarginLineNumbers(stageEl, textLayerEl) {
+    const tl = textLayerEl || (stageEl && stageEl.querySelector('.textLayer'));
+    if (tl) {
+      tl.querySelectorAll('.old-margin-lineno').forEach((elNode) => {
+        elNode.classList.remove('old-margin-lineno');
+      });
+    }
+    const info = collectDiffTextEntries(stageEl, textLayerEl);
+    if (!info || info.entries.length === 0) return;
+    const { textLayer, entries, skipIdx } = info;
+    const skipParents = new Set();
+    for (const idx of skipIdx) {
+      const parent = entries[idx].parent;
+      if (
+        parent &&
+        parent !== textLayer &&
+        parent.tagName === 'SPAN' &&
+        /^\d{1,4}$/.test((parent.textContent || '').trim())
+      ) {
+        skipParents.add(parent);
+      }
+    }
+    textLayer.querySelectorAll('.old-margin-lineno').forEach((elNode) => {
+      if (!skipParents.has(elNode)) elNode.classList.remove('old-margin-lineno');
+    });
+    skipParents.forEach((elNode) => {
+      elNode.classList.add('old-margin-lineno');
+    });
   }
 
   function extractPdfTextSelection(stageEl, range) {
-    const textLayer = stageEl.querySelector('.textLayer');
-    if (!textLayer) return null;
-    const stageRect = stageEl.getBoundingClientRect();
-    if (!stageRect.width || !stageRect.height) return null;
+    const info = collectDiffTextEntries(stageEl);
+    if (!info) return null;
+    const { stageRect, entries, skipIdx } = info;
 
     const chars = [];
     const selectedParts = [];
@@ -1943,18 +2070,10 @@
     let selEndIdx = -1;
     let prevRect = null;
 
-    const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      const raw = node.nodeValue || '';
-      if (!raw) continue;
-      const parent = node.parentElement;
-      if (!parent) continue;
-      const r = parent.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) continue;
-
-      // Skip extreme left/right ACL review margin line numbers (001..999)
-      if (isMarginLineNumberNode(node, stageRect)) continue;
+    for (let entryIdx = 0; entryIdx < entries.length; entryIdx++) {
+      if (skipIdx.has(entryIdx)) continue;
+      const { node, parent, raw, r } = entries[entryIdx];
+      if (parent && parent.classList && parent.classList.contains('old-margin-lineno')) continue;
 
       const newLine =
         prevRect &&
