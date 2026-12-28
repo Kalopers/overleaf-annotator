@@ -1096,16 +1096,32 @@
   // ---------------------------------------------------------------------------
   // Fast Canvas Capture (Instant ObjectURL Crop + Deferred JPEG Context + Ref Resize)
   // ---------------------------------------------------------------------------
-  function canvasToBlob(canvas, mime = 'image/png', quality) {
+  function canvasToBlob(canvas, mime = 'image/png', quality, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
-      canvas.toBlob(
-        (blob) => {
-          if (blob) resolve(blob);
-          else reject(new Error(`Failed to encode ${mime}`));
-        },
-        mime,
-        quality
-      );
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`Timed out encoding ${mime}`));
+      }, timeoutMs);
+      try {
+        canvas.toBlob(
+          (blob) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (blob) resolve(blob);
+            else reject(new Error(`Failed to encode ${mime}`));
+          },
+          mime,
+          quality
+        );
+      } catch (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
     });
   }
 
@@ -1945,7 +1961,11 @@
       } else {
         closeComposer(true);
       }
-      upsertLocalComment(optimisticComment);
+      try {
+        upsertLocalComment(optimisticComment);
+      } catch (uiErr) {
+        console.warn('[overleaf-annotator] optimistic UI sync failed:', uiErr);
+      }
 
       const idleVersionAtSubmit = specVersion;
 
@@ -2014,11 +2034,19 @@
             }
           });
 
-          const res = await fetch(`${API_BASE}/projects/${projectId}/comments`, {
-            method: 'POST',
-            credentials: 'same-origin',
-            body: fd,
-          });
+          const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+          const fetchTimer = ctrl ? setTimeout(() => ctrl.abort(), 30000) : null;
+          let res;
+          try {
+            res = await fetch(`${API_BASE}/projects/${projectId}/comments`, {
+              method: 'POST',
+              credentials: 'same-origin',
+              body: fd,
+              ...(ctrl ? { signal: ctrl.signal } : {}),
+            });
+          } finally {
+            if (fetchTimer) clearTimeout(fetchTimer);
+          }
           if (!res.ok) {
             let detail = `HTTP ${res.status}`;
             try {
@@ -2586,7 +2614,7 @@
   function _buildPageTextStream(pageEl, dehyphen = false) {
     const info = collectPageTextEntries(pageEl);
     if (!info) return null;
-    const { entries, skipIdx } = info;
+    const { entries, skipIdx, pageRect } = info;
 
     const chars = [];
     const map = [];
@@ -3310,7 +3338,12 @@
       }
 
       if (c.target_type === 'pdf_text' && c.quote && textLen > 0) {
-        const reloc = relocateStalePdfText(pageEl, c);
+        let reloc = null;
+        try {
+          reloc = relocateStalePdfText(pageEl, c);
+        } catch (err) {
+          console.warn('[overleaf-annotator] relocateStalePdfText error:', err);
+        }
         if (reloc && reloc.bbox) {
           const hlRects = normalizeTextHighlightRects(reloc.highlightRects);
           const prev = state.relocatedMap.get(c.id);
@@ -3426,7 +3459,13 @@
 
   function renderAllPdfPageLayers() {
     const pages = document.querySelectorAll('.pdfViewer .page[data-page-number]');
-    pages.forEach((p) => renderPdfPageLayer(p));
+    pages.forEach((p) => {
+      try {
+        renderPdfPageLayer(p);
+      } catch (err) {
+        console.warn('[overleaf-annotator] renderPdfPageLayer error:', err);
+      }
+    });
     const pdfPane = document.querySelector('.pdf-viewer, .pdfjs-viewer-outer');
     if (pdfPane) {
       pdfPane.classList.toggle('ola-pdf-box-mode', state.boxMode);
@@ -5874,6 +5913,12 @@
     if (Date.now() - state.lastSyncOrMutationAt < 4500) return;
     refreshComments({ silent: true });
   }, 5000);
+  window.addEventListener('beforeunload', (e) => {
+    if (state.pendingUploads.size > 0) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
   window.addEventListener('focus', () => refreshComments({ silent: true }));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
